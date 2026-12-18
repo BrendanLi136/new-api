@@ -140,6 +140,12 @@ type TaskValidatedBillingProvider interface {
 	EstimateBillingValidated(c *gin.Context, info *relaycommon.RelayInfo) (map[string]float64, error)
 }
 
+// TaskSubmitBillingProvider distinguishes an absent adjustment from a
+// rejected hook. The host retains the reservation in either case.
+type TaskSubmitBillingProvider interface {
+	AdjustBillingOnSubmitValidated(info *relaycommon.RelayInfo, taskData []byte) (map[string]float64, error)
+}
+
 // TaskValidatedUsageFactsProvider is the tiered-billing counterpart to
 // TaskValidatedBillingProvider.
 type TaskValidatedUsageFactsProvider interface {

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
@@ -24,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -89,7 +91,11 @@ func TestRealtimeFetchAppliesChannelHeaderOverrides(t *testing.T) {
 
 func TestRealtimeFetchRefundsTaskItFindsFailed(t *testing.T) {
 	database := setupRelayChannelDB(t)
-	require.NoError(t, database.AutoMigrate(&model.Task{}, &model.User{}, &model.Log{}))
+	require.NoError(t, database.AutoMigrate(&model.Task{}, &model.User{}, &model.Token{}, &model.Log{}))
+	display := config.GlobalConfig.Get("response_billing").(*operation_setting.ResponseBillingSetting)
+	previousDisplay := *display
+	display.Enabled = true
+	t.Cleanup(func() { *display = previousDisplay })
 	previousLogDB := model.LOG_DB
 	previousFactory := service.GetTaskAdaptorFunc
 	previousRedis := common.RedisEnabled
@@ -114,17 +120,39 @@ func TestRealtimeFetchRefundsTaskItFindsFailed(t *testing.T) {
 	channel := &model.Channel{Name: "realtime-refund", Type: constant.ChannelTypeGemini, Key: "channel-key", BaseURL: &server.URL}
 	require.NoError(t, database.Create(channel).Error)
 	require.NoError(t, database.Create(&model.User{Id: 7, Username: "realtime-owner", Quota: 100}).Error)
+	require.NoError(t, database.Create(&model.Token{Id: 4, UserId: 7, Key: "realtime-test", RemainQuota: 100, UsedQuota: 1000}).Error)
 	task := &model.Task{
 		TaskID: "public-task", Platform: constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeGemini)),
 		UserId: 7, ChannelId: channel.Id, Quota: 1000,
 		Status: model.TaskStatusInProgress, Progress: "50%",
 		PrivateData: model.TaskPrivateData{
 			Key: "channel-key", UpstreamTaskID: base64.RawURLEncoding.EncodeToString([]byte("operations/task-1")),
+			TokenId: 4, Execution: &model.TaskExecutionSnapshot{RequestID: "original-submit"},
+			BillingSettlement: &model.TaskBillingSettlement{Version: 1, SubmissionConfirmed: true, QuotaPerUnit: "500000", USDExchangeRate: "7.3"},
 		},
 	}
 	require.NoError(t, database.Create(task).Error)
 
-	tryRealtimeFetch(task, true)
+	fetch := func(path string, token int) ([]byte, *dto.TaskError) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodGet, path+task.TaskID, nil)
+		c.Params = gin.Params{{Key: "task_id", Value: task.TaskID}}
+		c.Set("id", 7)
+		c.Set("token_id", token)
+		return videoFetchByIDRespBodyBuilder(c)
+	}
+	response, fetchErr := fetch("/v1/video/generations/", 4)
+	require.Nil(t, fetchErr)
+	assert.Equal(t, "failed", ojson.GetBytes(response, "data.status").Str)
+	assert.JSONEq(t, `{"amount_cny":"0.000000","settlement":"settled","task_id":"public-task","request_id":"original-submit"}`, ojson.GetBytes(response, "newapi_billing").Raw)
+	server.Close()
+	response, fetchErr = fetch("/v1/videos/", 4)
+	require.Nil(t, fetchErr)
+	assert.Equal(t, "failed", ojson.GetBytes(response, "status").Str)
+	assert.Equal(t, "0.000000", ojson.GetBytes(response, "newapi_billing.amount_cny").Str)
+	response, fetchErr = fetch("/v1/videos/", 5)
+	require.Nil(t, fetchErr)
+	assert.False(t, ojson.GetBytes(response, "newapi_billing").Exists())
 
 	var stored model.Task
 	require.NoError(t, database.First(&stored, task.ID).Error)
@@ -134,6 +162,12 @@ func TestRealtimeFetchRefundsTaskItFindsFailed(t *testing.T) {
 	var user model.User
 	require.NoError(t, database.First(&user, 7).Error)
 	assert.Equal(t, 1100, user.Quota)
+	stored.PrivateData.ResultDiscarded = true
+	require.NoError(t, database.Model(&stored).Update("private_data", stored.PrivateData).Error)
+	response, fetchErr = fetch("/v1/videos/", 4)
+	assert.Empty(t, response)
+	require.NotNil(t, fetchErr)
+	assert.Equal(t, "task_not_exist", fetchErr.Code)
 }
 
 func TestApplyChannelPinPreservesOriginTasksAndRetryMode(t *testing.T) {

@@ -19,6 +19,7 @@ import (
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
@@ -37,6 +38,7 @@ var (
 )
 
 func GetTask(c *gin.Context) {
+	display := operation_setting.GetResponseBilling()
 	task, exists, err := model.GetByTaskId(c.GetInt("id"), c.Param("key"))
 	if err != nil {
 		videoProxyError(c, http.StatusInternalServerError, "server_error", "Failed to query task")
@@ -54,7 +56,7 @@ func GetTask(c *gin.Context) {
 	if task.Status == model.TaskStatusSuccess && task.HasLegacyResultURL() {
 		failReason = ""
 	}
-	c.JSON(http.StatusOK, gin.H{
+	body := gin.H{
 		"task_id":     task.TaskID,
 		"platform":    task.Platform,
 		"status":      task.Status,
@@ -62,7 +64,14 @@ func GetTask(c *gin.Context) {
 		"fail_reason": failReason,
 		"created_at":  createdAt,
 		"finished_at": task.FinishTime,
-	})
+	}
+	if c.Request.Method == http.MethodGet && c.Request.URL.Path == "/v1/tasks/"+c.Param("key") {
+		if billing := service.TaskResponseBilling(c, display, task); billing != nil {
+			service.PrivateBillingHeaders(c.Writer.Header())
+			body["newapi_billing"] = billing
+		}
+	}
+	c.JSON(http.StatusOK, body)
 }
 
 func GetTaskArtifacts(c *gin.Context) {

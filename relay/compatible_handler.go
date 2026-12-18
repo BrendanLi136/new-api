@@ -85,14 +85,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 			return newApiErr
 		}
 
-		var containAudioTokens = usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0
-		var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-
-		if containAudioTokens && containsAudioRatios {
-			service.PostAudioConsumeQuota(c, info, usage, nil)
-		} else {
-			service.PostTextConsumeQuota(c, info, usage, nil)
-		}
+		settleChatUsage(c, info, usage)
 		return nil
 	}
 
@@ -188,13 +181,20 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		return newApiErr
 	}
 
-	var containAudioTokens = usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0
-	var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-
-	if containAudioTokens && containsAudioRatios {
-		service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), nil)
-	} else {
-		service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-	}
+	settleChatUsage(c, info, usage.(*dto.Usage))
 	return nil
+}
+
+func settleChatUsage(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) {
+	containAudioTokens := usage != nil && (usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0)
+	containsAudioRatios := ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
+	var result service.ChatSettlement
+	if containAudioTokens && containsAudioRatios {
+		result = service.SettleAudioQuota(c, info, usage, nil)
+	} else {
+		result = service.SettleTextQuota(c, info, usage, nil)
+	}
+	if billing := helper.ChatBilling(c); billing != nil {
+		billing.Settlement = &result
+	}
 }

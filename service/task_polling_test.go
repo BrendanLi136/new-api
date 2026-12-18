@@ -342,6 +342,10 @@ func TestUpdateBatchTasksSettlesTieredUsageForTerminalStates(t *testing.T) {
 			expression := `tier("actual", u("units"))`
 			task := makeTask(userID, channelID, preConsumedQuota, tokenID, BillingSourceWallet, 0)
 			task.TaskID = "task_batch_tiered_" + string(testCase.status)
+			task.PrivateData.BillingSettlement = &model.TaskBillingSettlement{
+				Version: model.TaskBillingSettlementVersion, SubmissionConfirmed: true,
+				QuotaPerUnit: "1000", USDExchangeRate: "7.3",
+			}
 			task.Platform = "batch-plugin"
 			task.PrivateData.UpstreamTaskID = "upstream_batch_tiered_" + string(testCase.status)
 			task.SetData(map[string]any{"provider_payload": "must-be-preserved"})
@@ -376,6 +380,12 @@ func TestUpdateBatchTasksSettlesTieredUsageForTerminalStates(t *testing.T) {
 			require.NoError(t, model.DB.First(&persisted, task.ID).Error)
 			assert.Equal(t, testCase.status, persisted.Status)
 			assert.Equal(t, testCase.actualQuota, persisted.Quota)
+			saved := persisted.PrivateData.BillingSettlement
+			require.NotNil(t, saved)
+			assert.True(t, saved.SubmissionConfirmed)
+			assert.Equal(t, testCase.status, saved.FinalStatus)
+			require.NotNil(t, saved.FinalQuota)
+			assert.Equal(t, testCase.actualQuota, *saved.FinalQuota)
 			var persistedData map[string]any
 			require.NoError(t, common.Unmarshal(persisted.Data, &persistedData))
 			assert.Equal(t, "must-be-preserved", persistedData["provider_payload"])
@@ -824,12 +834,14 @@ func TestSweepTimedOutTasksHonorsRefundRolloutBoundary(t *testing.T) {
 
 	legacyTask := makeTask(userID, 0, legacyTaskQuota, 0, BillingSourceWallet, 0)
 	legacyTask.TaskID = "legacy_timeout_without_refund"
+	legacyTask.PrivateData.BillingSettlement = &model.TaskBillingSettlement{Version: model.TaskBillingSettlementVersion, SubmissionConfirmed: true}
 	legacyTask.Progress = "50%"
 	legacyTask.SubmitTime = 1771718399 // 2026-02-21 23:59:59 UTC
 	require.NoError(t, model.DB.Create(legacyTask).Error)
 
 	modernTask := makeTask(userID, 0, modernTaskQuota, 0, BillingSourceWallet, 0)
 	modernTask.TaskID = "modern_timeout_with_refund"
+	modernTask.PrivateData.BillingSettlement = &model.TaskBillingSettlement{Version: model.TaskBillingSettlementVersion, SubmissionConfirmed: true}
 	modernTask.Progress = "50%"
 	modernTask.SubmitTime = 1771718400 // 2026-02-22 00:00:00 UTC
 	require.NoError(t, model.DB.Create(modernTask).Error)
@@ -848,6 +860,11 @@ func TestSweepTimedOutTasksHonorsRefundRolloutBoundary(t *testing.T) {
 	assert.EqualValues(t, model.TaskStatusFailure, reloadedModern.Status)
 	assert.Zero(t, reloadedLegacy.Quota)
 	assert.Zero(t, reloadedModern.Quota)
+	require.NotNil(t, reloadedLegacy.PrivateData.BillingSettlement)
+	assert.Nil(t, reloadedLegacy.PrivateData.BillingSettlement.FinalQuota)
+	require.NotNil(t, reloadedModern.PrivateData.BillingSettlement)
+	require.NotNil(t, reloadedModern.PrivateData.BillingSettlement.FinalQuota)
+	assert.Zero(t, *reloadedModern.PrivateData.BillingSettlement.FinalQuota)
 	assert.Contains(t, reloadedLegacy.FailReason, "old system")
 	assert.Equal(t, "Task timed out", reloadedModern.FailReason)
 	assert.Equal(t, initialQuota+modernTaskQuota, getUserQuota(t, userID))
@@ -1226,4 +1243,110 @@ func TestTaskReportsOnceAtTheFinalState(t *testing.T) {
 	sweepTimedOutTasks(context.Background())
 	sweepTimedOutTasks(context.Background())
 	assert.Equal(t, []string{"report_once:SUCCESS", "fails:FAILURE", "times_out:FAILURE"}, reported)
+
+	// Bulk failure paths never moved funds. They may report a generation
+	// failure, but must not confirm a refund or clobber a terminal winner.
+	for _, reason := range []string{"", "channel missing"} {
+		task := newTask(model.GenerateTaskID(), true)
+		task.PrivateData.BillingSettlement = &model.TaskBillingSettlement{Version: 1, SubmissionConfirmed: true, QuotaPerUnit: "500000", USDExchangeRate: "7.3"}
+		require.NoError(t, model.DB.Model(task).Update("private_data", task.PrivateData).Error)
+		stale := reload(task)
+		before := len(reported)
+		balance := getUserQuota(t, userID)
+		require.NoError(t, failTasksWithoutSettlement([]*model.Task{task}, reason))
+		require.NoError(t, failTasksWithoutSettlement([]*model.Task{stale}, reason))
+		stored := reload(task)
+		assert.Equal(t, model.TaskStatus(model.TaskStatusFailure), stored.Status)
+		assert.Equal(t, 1000, stored.Quota)
+		assert.Nil(t, stored.PrivateData.BillingSettlement.FinalQuota)
+		assert.Equal(t, balance, getUserQuota(t, userID))
+		assert.Len(t, reported, before+1)
+	}
+}
+
+// Run with the same real main and log databases as the accounting matrix.
+// Both workers have read the nonterminal task before either may finish.
+func runConcurrentTaskSettlement(t *testing.T) {
+	for _, status := range []string{model.TaskStatusSuccess, model.TaskStatusFailure} {
+		t.Run(status, func(t *testing.T) {
+			db := model.DB
+			user := model.User{Username: "billing-race", Quota: 900, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: "billing-race", RemainQuota: 900, Status: common.TokenStatusEnabled}
+			require.NoError(t, db.Create(&token).Error)
+			channel := model.Channel{Name: "billing-race", Key: "unused", Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&channel).Error)
+			seedChargedAccounting(t, user.Id, channel.Id, token.Id, 100, 1)
+			task := makeTask(user.Id, channel.Id, 100, token.Id, BillingSourceWallet, 0)
+			task.TaskID = model.GenerateTaskID()
+			task.PrivateData.UpstreamTaskID = "provider-id"
+			task.PrivateData.Execution = &model.TaskExecutionSnapshot{RequestID: "submit"}
+			task.PrivateData.BillingSettlement = &model.TaskBillingSettlement{Version: model.TaskBillingSettlementVersion, QuotaPerUnit: "500000", USDExchangeRate: "7.3"}
+			const expr = `tier("images", u("image_count") * 0.00008)`
+			task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{
+				ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), ExprVersion: 1, GroupRatio: 1, QuotaPerUnit: 500000,
+				UsageFacts: map[string]any{"image_count": float64(4)}, TaskUsageBilling: true,
+			}
+			require.NoError(t, db.Create(task).Error)
+			t.Cleanup(func() {
+				require.NoError(t, model.LOG_DB.Where("user_id = ?", user.Id).Delete(&model.Log{}).Error)
+				require.NoError(t, db.Unscoped().Delete(task).Error)
+				require.NoError(t, db.Unscoped().Delete(&token).Error)
+				require.NoError(t, db.Unscoped().Delete(&user).Error)
+				require.NoError(t, db.Unscoped().Delete(&channel).Error)
+			})
+
+			var workers [2]model.Task
+			for i := range workers {
+				require.NoError(t, db.First(&workers[i], task.ID).Error)
+			}
+			start := make(chan struct{})
+			finished := make(chan error, len(workers)+1)
+			for i := range workers {
+				go func() {
+					adaptor := &batchPollingAdaptor{results: map[string]*BatchTaskResult{
+						"provider-id": {TaskInfo: relaycommon.TaskInfo{Status: status, UsageFacts: map[string]any{"image_count": float64(2)}}, Data: map[string]any{"ready": true}},
+					}}
+					<-start
+					finished <- pollTaskBatch(t.Context(), adaptor, channel.Id, "", "", "", []*model.Task{&workers[i]})
+				}()
+			}
+			go func() {
+				<-start
+				finished <- task.ConfirmBilling(model.TaskBillingConfirmation{Submission: true})
+			}()
+			close(start)
+			for range len(workers) + 1 {
+				assert.NoError(t, <-finished)
+			}
+			var stored model.Task
+			require.NoError(t, db.First(&stored, task.ID).Error)
+			saved := stored.PrivateData.BillingSettlement
+			require.NotNil(t, saved)
+			assert.True(t, saved.SubmissionConfirmed)
+			assert.Equal(t, model.TaskStatus(status), stored.Status)
+			assert.Equal(t, stored.Status, saved.FinalStatus)
+			require.NotNil(t, saved.FinalQuota)
+			want := 0
+			if status == model.TaskStatusSuccess {
+				want = 80
+				require.NotNil(t, saved.ImageCount)
+				assert.Equal(t, 2, *saved.ImageCount)
+			}
+			assert.Equal(t, want, *saved.FinalQuota)
+			assert.Equal(t, want, stored.Quota)
+			assert.Equal(t, 1000-want, getUserQuota(t, user.Id))
+			assert.Equal(t, 1000-want, getTokenRemainQuota(t, token.Id))
+			used, requests := getUserUsageAccounting(t, user.Id)
+			assert.Equal(t, want, used)
+			assert.Equal(t, 1, requests)
+			assert.EqualValues(t, want, getChannelUsedQuota(t, channel.Id))
+			var logs []model.Log
+			require.NoError(t, model.LOG_DB.Where("user_id = ?", user.Id).Find(&logs).Error)
+			require.Len(t, logs, 1)
+			assert.Equal(t, model.LogTypeRefund, logs[0].Type)
+			assert.Equal(t, 100-want, logs[0].Quota)
+			assert.Contains(t, logs[0].Other, task.TaskID)
+		})
+	}
 }

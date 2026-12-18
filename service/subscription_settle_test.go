@@ -14,6 +14,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -252,9 +253,22 @@ func TestRecalculateTaskQuota_SubscriptionOverrunCapsPlan(t *testing.T) {
 	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceSubscription, sub.Id)
+	task.Status = model.TaskStatusSuccess
+	task.PrivateData.Execution = &model.TaskExecutionSnapshot{RequestID: "subscription"}
+	task.PrivateData.BillingSettlement = &model.TaskBillingSettlement{Version: 1, SubmissionConfirmed: true, QuotaPerUnit: "500000", USDExchangeRate: "7.3"}
 	require.NoError(t, model.DB.Create(task).Error)
 
 	RecalculateTaskQuota(ctx, task, actualQuota, common.NewMessage("subscription overrun settle"))
+	request, _ := gin.CreateTestContext(httptest.NewRecorder())
+	request.Request = httptest.NewRequest(http.MethodGet, "/v1/tasks/"+task.TaskID, nil)
+	request.Set("id", userID)
+	request.Set("token_id", tokenID)
+	display := operation_setting.GetResponseBilling()
+	display.Enabled = true
+	billing := TaskResponseBilling(request, display, task)
+	require.NotNil(t, billing)
+	require.NotNil(t, billing.AmountCNY)
+	assert.Equal(t, "0.002920", *billing.AmountCNY, "the displayed charge is 200, not the plan's remaining 50")
 
 	assert.Equal(t, int64(1000), getSubscriptionUsed(t, sub.Id))
 	assert.Equal(t, actualQuota, task.Quota)

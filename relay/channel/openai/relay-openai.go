@@ -177,6 +177,11 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	}
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
+		// Only these last writes ignore transport errors. Earlier checked
+		// writes, including a penultimate usage frame, stay synchronous.
+		if billing := helper.ChatBilling(c); billing != nil {
+			billing.AllowUsageTail()
+		}
 		if shouldSendLastResp {
 			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
 		}

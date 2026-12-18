@@ -237,6 +237,11 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if key == "response_billing.enabled" || key == "response_billing.include_usage" {
+		if _, err := strconv.ParseBool(value); err != nil {
+			return common.NewMessage("Invalid parameters")
+		}
+	}
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
 	}

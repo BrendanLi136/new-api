@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 
 	"github.com/gin-gonic/gin"
@@ -63,6 +64,11 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 
 	// set Content-Length header manually BEFORE calling WriteHeader
 	c.Writer.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+	// This copy already treats a write failure as a transport error. A
+	// checked write elsewhere must stay synchronous even on the same route.
+	if billing, ok := common.GetContextKeyType[interface{ AllowBillingJSON() }](c, constant.ContextKeyChatBillingWriter); ok {
+		billing.AllowBillingJSON()
+	}
 
 	// Write header with status code (this sends the headers)
 	if src != nil {

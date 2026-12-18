@@ -19,6 +19,10 @@ import (
 
 type TaskStatus string
 
+func (t TaskStatus) Terminal() bool {
+	return t == TaskStatusSuccess || t == TaskStatusFailure
+}
+
 func (t TaskStatus) ToVideoStatus() string {
 	var status string
 	switch t {
@@ -119,11 +123,12 @@ type TaskPrivateData struct {
 	// other private task state so public task DTOs cannot expose it by accident.
 	Execution *TaskExecutionSnapshot `json:"execution,omitempty"`
 	// 计费上下文：用于异步退款/差额结算（轮询阶段读取）
-	BillingSource  string              `json:"billing_source,omitempty"`  // "wallet" 或 "subscription"
-	SubscriptionId int                 `json:"subscription_id,omitempty"` // 订阅 ID，用于订阅退款
-	TokenId        int                 `json:"token_id,omitempty"`        // 令牌 ID，用于令牌额度退款
-	NodeName       string              `json:"node_name,omitempty"`       // 发起任务的节点名，轮询结算阶段据此归属日志而非最后查询节点
-	BillingContext *TaskBillingContext `json:"billing_context,omitempty"` // 计费参数快照（用于轮询阶段重新计算）
+	BillingSource     string                 `json:"billing_source,omitempty"`  // "wallet" 或 "subscription"
+	SubscriptionId    int                    `json:"subscription_id,omitempty"` // 订阅 ID，用于订阅退款
+	TokenId           int                    `json:"token_id,omitempty"`        // 令牌 ID，用于令牌额度退款
+	NodeName          string                 `json:"node_name,omitempty"`       // 发起任务的节点名，轮询结算阶段据此归属日志而非最后查询节点
+	BillingContext    *TaskBillingContext    `json:"billing_context,omitempty"` // 计费参数快照（用于轮询阶段重新计算）
+	BillingSettlement *TaskBillingSettlement `json:"billing_settlement,omitempty"`
 	// ResponsesBackground records that the openai_responses create request
 	// asked for background:true. Every task is durable and survives client
 	// disconnect regardless; this only echoes the protocol-level request
@@ -197,6 +202,9 @@ type TaskBillingContext struct {
 	OriginModelName string                       `json:"origin_model_name,omitempty"` // 模型名称，必须为OriginModelName
 	PerCallBilling  bool                         `json:"per_call_billing,omitempty"`  // 按次计费：跳过轮询阶段的差额结算
 	TieredSnapshot  *billingexpr.BillingSnapshot `json:"tiered_snapshot,omitempty"`
+	// A rejected submit hook can otherwise look identical to a valid
+	// reservation with no further adjustment at completion.
+	SubmissionFallback bool `json:"submission_fallback,omitempty"`
 }
 
 // ResultRetrievable reports whether retrieval surfaces (native query routes,
@@ -260,6 +268,7 @@ func GenerateTaskID() string {
 }
 
 func (p *TaskPrivateData) Scan(val any) error {
+	*p = TaskPrivateData{}
 	bytesValue := jsonScanBytes(val)
 	if len(bytesValue) == 0 {
 		return nil
@@ -277,7 +286,7 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
-		!p.ResultDiscarded && p.RequestPlugins == nil {
+		!p.ResultDiscarded && p.RequestPlugins == nil && p.BillingSettlement == nil {
 		return nil, nil
 	}
 	// 同 Properties.Value:string 避免 PG simple protocol 的 bytea 编码。
@@ -571,7 +580,8 @@ func (Task *Task) InsertWithContext(ctx context.Context, omitColumns ...string) 
 	return tx.Create(Task).Error
 }
 
-type taskSnapshot struct {
+// TaskSnapshot captures the fields a poll may change before its conditional update.
+type TaskSnapshot struct {
 	Status       TaskStatus
 	Progress     string
 	StartTime    int64
@@ -583,7 +593,7 @@ type taskSnapshot struct {
 	PollFailures int
 }
 
-func (s taskSnapshot) Equal(other taskSnapshot) bool {
+func (s TaskSnapshot) Equal(other TaskSnapshot) bool {
 	return s.Status == other.Status &&
 		s.Progress == other.Progress &&
 		s.StartTime == other.StartTime &&
@@ -595,8 +605,8 @@ func (s taskSnapshot) Equal(other taskSnapshot) bool {
 		s.PollFailures == other.PollFailures
 }
 
-func (t *Task) Snapshot() taskSnapshot {
-	return taskSnapshot{
+func (t *Task) Snapshot() TaskSnapshot {
+	return TaskSnapshot{
 		Status:       t.Status,
 		Progress:     t.Progress,
 		StartTime:    t.StartTime,
@@ -625,15 +635,10 @@ func (t *Task) UpdateQuota() error {
 // reports changed rows rather than matched rows, so a same-value no-op update
 // can also return false even when the status predicate still matched.
 //
-// Uses Model().Select("*").Updates() instead of Save() because GORM's Save
-// falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
-// zero rows, which silently bypasses the CAS guard.
+// This form replaces all polling fields. Callers with the original snapshot
+// should use UpdateFromSnapshot to preserve unrelated concurrent changes.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
-	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
-	if result.Error != nil {
-		return false, result.Error
-	}
-	return result.RowsAffected > 0, nil
+	return t.updateWithStatus(fromStatus, nil)
 }
 
 // TaskBulkUpdateByID performs an unconditional bulk UPDATE by primary key IDs.

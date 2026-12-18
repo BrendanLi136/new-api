@@ -72,6 +72,12 @@ func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewA
 func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	requestId := c.GetString(common.RequestIdKey)
+	var display operation_setting.ResponseBillingSnapshot
+	if relayFormat == types.RelayFormatOpenAI && c.Request.Method == http.MethodPost && c.Request.URL.Path == "/v1/chat/completions" {
+		display = operation_setting.GetResponseBilling()
+	}
+	billingPrepared := false
+	replyEnded := false
 	//group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 	//originalModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 
@@ -103,6 +109,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if newAPIError != nil {
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
+			if replyEnded {
+				return
+			}
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
 			upstreamURLs := common.UpstreamAddresses(c)
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
@@ -122,9 +131,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 					"error": newAPIError.ToClaudeError(upstreamURLs...),
 				})
 			default:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"error": newAPIError.ToOpenAIError(upstreamURLs...),
-				})
+				body := gin.H{"error": newAPIError.ToOpenAIError(upstreamURLs...)}
+				if billingPrepared && display.Enabled {
+					if c.Writer.Written() {
+						return
+					}
+					if billing := service.ChatResponseBilling(display, requestId, nil); billing != nil {
+						service.PrivateBillingHeaders(c.Writer.Header())
+						body["newapi_billing"] = billing
+					}
+				}
+				c.JSON(newAPIError.StatusCode, body)
 			}
 		}
 	}()
@@ -188,6 +205,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	defer func() {
 		newAPIError = relay.RefundFailedRequestBilling(c, relayInfo, newAPIError)
 	}()
+	billingPrepared = relayInfo.RelayMode == relayconstant.RelayModeChatCompletions
+	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
+		display.QuotaPerUnit = snap.QuotaPerUnit
+	}
 
 	retryParam := &service.RetryParam{
 		Ctx:         c,
@@ -230,7 +251,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		// The request plugins' reply checks read the answer this attempt
 		// writes; without a reply instance nothing changes.
-		finishReply := requestplugin.Reply(c, relayFormat, relayInfo)
+		requestplugin.CaptureResponse(c, relayFormat, relayInfo)
+		var billing *helper.ChatBillingWriter
+		if billingPrepared && display.Enabled {
+			billing = helper.BeginChatBilling(c, relayInfo)
+		}
+		finishReply := requestplugin.CheckReply(c, relayFormat, relayInfo)
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
 			newAPIError = relay.WssHelper(c, relayInfo)
@@ -242,6 +268,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = relayHandler(c, relayInfo)
 		}
 		finishReply()
+		if billing != nil {
+			billing.Finish(c, display, newAPIError == nil)
+			replyEnded = billing.ReplyEnded()
+		}
 
 		if newAPIError == nil {
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
@@ -253,6 +283,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.LastError = newAPIError
 
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		if billing != nil && billing.SentAnswer() && decision.Action == "retry" {
+			decision = service.PolicyDecision{Action: "stop", Reason: "response_started", Source: "system"}
+		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
@@ -516,6 +549,30 @@ type taskSubmissionOutcome struct {
 	Result    *relay.TaskSubmitResult
 	Task      *model.Task
 	RelayInfo *relaycommon.RelayInfo
+	Billing   *service.ResponseBilling
+}
+
+// Protocol bridges and native presenters share the submission lifecycle,
+// but only these host-owned POSTs publish a billing extension.
+func hostTaskSubmission(c *gin.Context) bool {
+	if c.Request.Method != http.MethodPost {
+		return false
+	}
+	if _, native := c.Get(pluginruntime.ContextKeyPinnedRoute); native {
+		return false
+	}
+	path := c.Request.URL.Path
+	if path == "/v1/videos" || path == "/v1/video/generations" {
+		return true
+	}
+	if key, ok := strings.CutPrefix(path, "/v1/tasks/"); ok {
+		return key != "" && !strings.Contains(key, "/")
+	}
+	if rest, ok := strings.CutPrefix(path, "/v1/videos/"); ok {
+		id, remix := strings.CutSuffix(rest, "/remix")
+		return remix && id != "" && !strings.Contains(id, "/")
+	}
+	return false
 }
 
 func RelayTask(c *gin.Context) {
@@ -586,6 +643,10 @@ func executeTaskSubmissionWith(
 	relayInfo *relaycommon.RelayInfo,
 	submit taskSubmitAttempt,
 ) (*taskSubmissionOutcome, *taskdto.TaskError) {
+	var display operation_setting.ResponseBillingSnapshot
+	if hostTaskSubmission(c) {
+		display = operation_setting.GetResponseBilling()
+	}
 	policy := service.RequestPolicy(c)
 	diagnostics := newTaskPluginSubmitDiagnostics(c)
 	diagnostics.start(relayInfo)
@@ -774,19 +835,23 @@ func executeTaskSubmissionWith(
 	stage = "insert"
 	task := model.InitTask(result.Platform, relayInfo)
 	task.PrivateData.Execution = service.TaskExecutionSnapshotFromContext(c)
+	if display.Enabled && !c.Writer.Written() && strings.TrimSpace(c.GetString(common.RequestIdKey)) != "" {
+		task.PrivateData.BillingSettlement = service.NewTaskBillingSettlement(display, relayInfo.TieredBillingSnapshot)
+	}
 	task.PrivateData.UpstreamTaskID = result.UpstreamTaskID
 	task.PrivateData.BillingSource = relayInfo.BillingSource
 	task.PrivateData.SubscriptionId = relayInfo.SubscriptionId
 	task.PrivateData.TokenId = relayInfo.TokenId
 	task.PrivateData.NodeName = common.NodeName
 	task.PrivateData.BillingContext = &model.TaskBillingContext{
-		ModelPrice:      relayInfo.PriceData.ModelPrice,
-		GroupRatio:      relayInfo.PriceData.GroupRatioInfo.GroupRatio,
-		ModelRatio:      relayInfo.PriceData.ModelRatio,
-		OtherRatios:     relayInfo.PriceData.OtherRatios(),
-		OriginModelName: relayInfo.OriginModelName,
-		PerCallBilling:  common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
-		TieredSnapshot:  relayInfo.TieredBillingSnapshot,
+		ModelPrice:         relayInfo.PriceData.ModelPrice,
+		GroupRatio:         relayInfo.PriceData.GroupRatioInfo.GroupRatio,
+		ModelRatio:         relayInfo.PriceData.ModelRatio,
+		OtherRatios:        relayInfo.PriceData.OtherRatios(),
+		OriginModelName:    relayInfo.OriginModelName,
+		PerCallBilling:     common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
+		TieredSnapshot:     relayInfo.TieredBillingSnapshot,
+		SubmissionFallback: task.PrivateData.BillingSettlement != nil && result.BillingFallback,
 	}
 	task.Quota = result.Quota
 	task.Data = result.TaskData
@@ -815,7 +880,7 @@ func executeTaskSubmissionWith(
 	// The presenter reads the in-memory snapshot. Asynchronous tasks also
 	// need it in storage for polling and retrieval.
 	var insertOmits []string
-	immediateTerminal := result.Immediate != nil && (result.Immediate.Status == model.TaskStatusSuccess || result.Immediate.Status == model.TaskStatusFailure)
+	immediateTerminal := result.Immediate != nil && task.Status.Terminal()
 	if pluginruntime.DiscardsImmediateResult(c) {
 		if immediateTerminal {
 			task.PrivateData.ResultDiscarded = true
@@ -856,6 +921,19 @@ func executeTaskSubmissionWith(
 		diagnostics.failed("settle", "billing_error", taskErr, true)
 		return nil, taskErr
 	}
+	var billing *service.ResponseBilling
+	if task.PrivateData.BillingSettlement != nil {
+		update := model.TaskBillingConfirmation{Submission: true}
+		if immediateTerminal && !result.BillingFallback && !result.Immediate.UsageRejected {
+			update.Final = true
+			update.PreviousQuota = result.Quota
+			update.ImageCount = result.FinalImageCount
+		}
+		if err := task.ConfirmBilling(update); err != nil {
+			logger.LogWarn(c, common.LogText("failed to confirm task submission billing, task %s: %v", task.TaskID, err))
+		}
+		billing = service.TaskResponseBilling(c, display, task)
+	}
 	perfmetrics.RecordImmediateTaskResult(relayInfo, result.Immediate)
 	if task.Status != model.TaskStatusFailure {
 		service.MarkRequestPolicySuccess(c, nil)
@@ -865,7 +943,7 @@ func executeTaskSubmissionWith(
 	service.LogTaskConsumption(c, relayInfo, task)
 	diagnostics.complete(task, result.Quota)
 
-	return &taskSubmissionOutcome{Result: result, Task: task, RelayInfo: relayInfo}, nil
+	return &taskSubmissionOutcome{Result: result, Task: task, RelayInfo: relayInfo, Billing: billing}, nil
 }
 
 func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
@@ -911,7 +989,15 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
 		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && pinned.Protocol == "openai_video" && pinned.Operation.Name == "create" {
 			diagnostics.present(outcome.Task, "openai_video_create")
-			c.JSON(http.StatusOK, outcome.Task.ToOpenAIVideo())
+			video := outcome.Task.ToOpenAIVideo()
+			if outcome.Billing != nil {
+				if data, err := common.Marshal(video); err == nil {
+					service.PrivateBillingHeaders(c.Writer.Header())
+					c.Data(http.StatusOK, "application/json; charset=utf-8", service.ParseBillingObject(data).WithBilling(outcome.Billing))
+					return
+				}
+			}
+			c.JSON(http.StatusOK, video)
 			return
 		}
 	}
@@ -920,13 +1006,18 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 		createdAt = outcome.Task.SubmitTime
 	}
 	diagnostics.present(outcome.Task, "host_fallback")
-	c.JSON(http.StatusOK, map[string]any{
+	body := gin.H{
 		"id":         outcome.Task.TaskID,
 		"task_id":    outcome.Task.TaskID,
 		"status":     "queued",
 		"model":      outcome.RelayInfo.OriginModelName,
 		"created_at": createdAt,
-	})
+	}
+	if outcome.Billing != nil {
+		service.PrivateBillingHeaders(c.Writer.Header())
+		body["newapi_billing"] = outcome.Billing
+	}
+	c.JSON(http.StatusOK, body)
 }
 
 func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {

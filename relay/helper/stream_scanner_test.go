@@ -13,10 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -411,11 +413,16 @@ func TestStreamScannerHandler_PingSentDuringSlowUpstream(t *testing.T) {
 	resp := &http.Response{Body: pr}
 	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
 
+	c.Set(common.RequestIdKey, "ping-test")
+	writer := BeginChatBilling(c, info)
 	var count atomic.Int64
 	done := make(chan struct{})
 	go func() {
 		StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
 			count.Add(1)
+			if err := StringData(c, `{"id":"chat-live","created":1,"model":"chat","choices":[{"delta":{"content":"`+data+`"}}]}`); err != nil {
+				sr.Error(err)
+			}
 		})
 		close(done)
 	}()
@@ -428,7 +435,16 @@ func TestStreamScannerHandler_PingSentDuringSlowUpstream(t *testing.T) {
 
 	assert.Equal(t, int64(4), count.Load())
 
+	info.StreamStatus.MarkCompleted()
+	Done(c)
+	writer.Settlement = &service.ChatSettlement{Quota: 50}
+	display := operation_setting.GetResponseBilling()
+	display.Enabled = true
+	writer.Finish(c, display, true)
 	body := recorder.Body.String()
+	assert.Equal(t, 1, strings.Count(body, "newapi_billing"))
+	assert.Equal(t, 4, strings.Count(body, "chunk_"))
+	assert.True(t, strings.HasSuffix(body, "data: [DONE]\n\n"))
 	pingCount := strings.Count(body, ": PING")
 	assert.GreaterOrEqual(t, pingCount, 1,
 		"expected at least 1 ping during slow stream with 1s interval; got %d", pingCount)

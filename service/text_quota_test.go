@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -42,7 +43,8 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 		{common.DatabaseTypePostgreSQL, "TEST_FIXED_POSTGRES_DSN", "TEST_FIXED_POSTGRES_LOG_DSN"},
 	} {
 		t.Run(string(dialect.name), func(t *testing.T) {
-			var driver gorm.Dialector = sqlite.Open(":memory:")
+			// Use independent SQLite connections for the two competing pollers.
+			var driver gorm.Dialector = sqlite.Open(filepath.Join(t.TempDir(), "main.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(3000)")
 			if dialect.env != "" {
 				dsn := os.Getenv(dialect.env)
 				if dsn == "" {
@@ -58,7 +60,7 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			require.NoError(t, err)
 			sqlDB, err := db.DB()
 			require.NoError(t, err)
-			sqlDB.SetMaxOpenConns(1)
+			sqlDB.SetMaxOpenConns(2)
 			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 			logDB := db
 			if logDSN := os.Getenv(dialect.logEnv); logDSN != "" || dialect.name == common.DatabaseTypeSQLite {
@@ -76,11 +78,14 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 				t.Cleanup(func() { require.NoError(t, logSQL.Close()) })
 			}
 			oldDB, oldLogDB := model.DB, model.LOG_DB
+			oldReminders := common.QuotaRemindEnabled
+			common.QuotaRemindEnabled = false
+			t.Cleanup(func() { common.QuotaRemindEnabled = oldReminders })
 			oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
 			model.DB, model.LOG_DB = db, logDB
 			common.SetDatabaseTypes(dialect.name, dialect.name)
 			t.Cleanup(func() { model.DB, model.LOG_DB = oldDB, oldLogDB; common.SetDatabaseTypes(oldMainType, oldLogType) })
-			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}))
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Task{}))
 			require.NoError(t, logDB.AutoMigrate(&model.Log{}))
 			versionQuery := "select version()"
 			if dialect.name == common.DatabaseTypeSQLite {
@@ -90,6 +95,7 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 			t.Logf("database: %s", version)
 			runFixedPriceAccountingCases(t, db, logDB)
+			t.Run("competing task pollers", runConcurrentTaskSettlement)
 		})
 	}
 }
@@ -109,9 +115,11 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		estimate                                  int
 		usage                                     *dto.Usage
 		audio, stream, refund, insufficient, tool bool
-		realtime, reserveInsufficient             bool
+		realtime, reserveInsufficient, fallback   bool
+		failAdjustment                            string
 		wallet, outboundImages, retryReservation  int
 		groupRatio                                float64
+		retryGroup                                *float64
 		want                                      int
 		unit                                      billingexpr.BillingUnit
 		requestedImages, actualImages             int
@@ -119,12 +127,16 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		{name: "missing usage charges once", expression: flat, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "zero usage charges once", expression: flat, usage: &dto.Usage{}, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "stream charges once", expression: flat, stream: true, usage: &dto.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120}, want: 5000, unit: billingexpr.BillingUnitRequest},
+		{name: "retry in pricier group charges final price once", expression: flat, retryGroup: common.GetPointer(2.0), want: 10000, unit: billingexpr.BillingUnitRequest},
+		{name: "retry in free group refunds full reservation", expression: flat, retryGroup: common.GetPointer(0.0), want: 0, unit: billingexpr.BillingUnitRequest},
 		{name: "audio zero usage charges once", expression: flat, audio: true, usage: &dto.Usage{}, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "audio missing usage charges once", expression: flat, audio: true, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "token reservation refunds to fixed price", expression: mixed, estimate: 50000, usage: &dto.Usage{PromptTokens: 100, TotalTokens: 100}, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "fixed reservation settles token fallback", expression: mixed, estimate: 100, usage: &dto.Usage{PromptTokens: 50000, TotalTokens: 50000}, want: 50000, unit: billingexpr.BillingUnitToken},
+		{name: "wallet failure keeps both reservations", expression: mixed, estimate: 100, usage: &dto.Usage{PromptTokens: 50000, TotalTokens: 50000}, want: 50000, failAdjustment: "quota"},
+		{name: "token failure after funding was committed", expression: mixed, estimate: 100, usage: &dto.Usage{PromptTokens: 50000, TotalTokens: 50000}, want: 50000, failAdjustment: "remain_quota"},
 		{name: "missing usage uses estimated token fallback", expression: mixed, estimate: 50000, want: 50000, unit: billingexpr.BillingUnitToken},
-		{name: "evaluation error retains fixed reservation metadata", expression: `p == 50 ? tier("error", param("missing") * p + img_cr * 2) : tier("request", fixed(0.01))`, estimate: 100, usage: &dto.Usage{PromptTokens: 50, TotalTokens: 50}, want: 5000, unit: billingexpr.BillingUnitRequest},
+		{name: "evaluation error retains fixed reservation metadata", fallback: true, expression: `p == 50 ? tier("error", param("missing") * p + img_cr * 2) : tier("request", fixed(0.01))`, estimate: 100, usage: &dto.Usage{PromptTokens: 50, TotalTokens: 50}, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "explicit zero remains free", expression: `tier("free", fixed(0))`, usage: &dto.Usage{PromptTokens: 100, TotalTokens: 100}, unit: billingexpr.BillingUnitRequest},
 		{name: "multipliers and separate tool surcharge", expression: flat + ` * (param("fast") == true ? 2 : 1)`, groupRatio: 1.5, tool: true, want: 18000, unit: billingexpr.BillingUnitRequest},
 		{name: "failed request refunds exactly once", expression: flat, refund: true},
@@ -177,6 +189,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			require.NoError(t, err)
 			snapshot := &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: tc.expression, ExprHash: billingexpr.ExprHashString(tc.expression), QuotaPerUnit: common.QuotaPerUnit, GroupRatio: group, EstimatedTier: trace.MatchedTier, EstimatedBillingUnit: trace.BillingUnit, EstimatedFixedPrice: trace.FixedPrice, EstimatedQuotaAfterGroup: reservation}
 			snapshot.EstimatedImageCount = trace.ImageCount
+			snapshot.EstimatedQuotaBeforeGroup = cost / 1_000_000 * common.QuotaPerUnit
 			info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}, OriginModelName: "fixed-test", UsingGroup: "default", UserGroup: "default", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, ForcePreConsume: true, StartTime: time.Now(), IsStream: tc.stream, RelayFormat: types.RelayFormatOpenAI, PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: group}}, TieredBillingSnapshot: snapshot, BillingRequestInput: request}
 			info.SetEstimatePromptTokens(tc.estimate)
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -194,6 +207,12 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 				held, err := model.GetUserQuota(user.Id, true)
 				require.NoError(t, err)
 				assert.Equal(t, quota-reservation, held)
+				if tc.retryGroup != nil {
+					info.UsingGroup = "retry"
+					info.PriceData.GroupRatioInfo.GroupRatio = *tc.retryGroup
+					require.Nil(t, PrepareTieredBillingForSelectedGroup(ctx, info))
+					assert.Equal(t, max(reservation, tc.want), info.Billing.GetPreConsumedQuota())
+				}
 				if tc.outboundImages > 0 {
 					reserveErr := PrepareImageBillingForRequest(ctx, info, tc.outboundImages)
 					if tc.reserveInsufficient {
@@ -240,19 +259,82 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					if tc.tool {
 						info.ResponsesUsageInfo = &relaycommon.ResponsesUsageInfo{BuiltInTools: map[string]*relaycommon.BuildInToolInfo{"fixed_billing_tool": {CallCount: 1}}}
 					}
+					var result ChatSettlement
+					if tc.failAdjustment != "" {
+						const name = "test:settle_adjustment_error"
+						require.NoError(t, db.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
+							if columns, ok := tx.Statement.Dest.(map[string]any); ok && columns[tc.failAdjustment] != nil {
+								tx.AddError(assert.AnError)
+							}
+						}))
+						t.Cleanup(func() { require.NoError(t, db.Callback().Update().Remove(name)) })
+					}
 					if tc.realtime {
 						PostWssConsumeQuota(ctx, info, info.OriginModelName, &dto.RealtimeUsage{
 							InputTokens: tc.usage.PromptTokens, OutputTokens: tc.usage.CompletionTokens, TotalTokens: tc.usage.TotalTokens,
 						}, nil)
 					} else if tc.audio {
-						PostAudioConsumeQuota(ctx, info, tc.usage, nil)
+						result = SettleAudioQuota(ctx, info, tc.usage, nil)
 					} else {
-						PostTextConsumeQuota(ctx, info, tc.usage, nil)
+						result = SettleTextQuota(ctx, info, tc.usage, nil)
+					}
+					if tc.failAdjustment != "" {
+						require.ErrorIs(t, result.Err, assert.AnError)
+						display := operation_setting.GetResponseBilling()
+						display.Enabled = true
+						assert.Nil(t, ChatResponseBilling(display, "submit", &result))
+						wallet := quota - tc.want
+						if tc.failAdjustment == "quota" {
+							wallet = quota - reservation
+						}
+						assert.Equal(t, wallet, getUserQuota(t, user.Id))
+						assert.Equal(t, startingQuota-reservation, getTokenRemainQuota(t, token.Id))
+						used, requests := getUserUsageAccounting(t, user.Id)
+						assert.Equal(t, tc.want, used)
+						assert.Equal(t, 1, requests)
+						assert.EqualValues(t, tc.want, getChannelUsedQuota(t, channel.Id))
+						var logs []model.Log
+						require.NoError(t, logDB.Where("user_id = ?", user.Id).Find(&logs).Error)
+						require.Len(t, logs, 1)
+						assert.Equal(t, tc.want, logs[0].Quota)
+						return
 					}
 					require.NoError(t, info.Billing.Settle(tc.want), "a repeated settlement must not charge again")
 					var log model.Log
 					require.NoError(t, logDB.Where("user_id = ?", user.Id).Take(&log).Error)
 					assert.Equal(t, tc.want, log.Quota)
+					if !tc.realtime {
+						require.NoError(t, result.Err)
+						assert.Equal(t, log.Quota, result.Quota)
+						assert.Equal(t, log.PromptTokens, result.InputTokens)
+						assert.Equal(t, log.CompletionTokens, result.OutputTokens)
+						display := operation_setting.GetResponseBilling()
+						display.Enabled = true
+						view := ChatResponseBilling(display, "submit", &result)
+						if tc.fallback {
+							assert.True(t, result.Fallback)
+							assert.Nil(t, view, "an expression fallback is not a confirmed amount")
+						} else {
+							require.NotNil(t, view)
+							assert.Equal(t, "settled", view.Settlement)
+							if tc.usage == nil && log.PromptTokens == 0 {
+								assert.Nil(t, view.Usage)
+							} else if tc.usage == nil {
+								require.NotNil(t, view.Usage)
+								assert.Equal(t, log.PromptTokens, *view.Usage.InputTokens)
+								assert.Nil(t, view.Usage.OutputTokens)
+							} else {
+								require.NotNil(t, view.Usage)
+								assert.Equal(t, log.PromptTokens, *view.Usage.InputTokens)
+								assert.Equal(t, log.CompletionTokens, *view.Usage.OutputTokens)
+								if tc.audio {
+									assert.Zero(t, view.Usage.CacheReadTokens)
+								} else if tc.expression == imageExpression {
+									assert.Equal(t, 300, view.Usage.CacheReadTokens)
+								}
+							}
+						}
+					}
 					assert.Equal(t, tc.stream, log.IsStream)
 					assert.NotContains(t, log.Content, "nothing was charged")
 					var other map[string]any
@@ -303,6 +385,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			assert.Equal(t, startingQuota-tc.want, token.RemainQuota)
 			assert.Equal(t, tc.want, user.UsedQuota)
 			assert.Equal(t, tc.want, token.UsedQuota)
+			assert.EqualValues(t, tc.want, getChannelUsedQuota(t, channel.Id))
 			if !tc.refund && !tc.insufficient {
 				assert.Equal(t, 1, user.RequestCount)
 			}
@@ -1704,4 +1787,46 @@ func TestPostTextConsumeQuotaLogsMissingUsageAsStructuredContent(t *testing.T) {
 	assert.Equal(t, []any{
 		map[string]any{"key": "Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"},
 	}, other["content_parts"])
+}
+
+func TestResponseBillingAmountAndUsage(t *testing.T) {
+	display := operation_setting.ResponseBillingSnapshot{
+		ResponseBillingSetting: operation_setting.ResponseBillingSetting{Enabled: true, IncludeUsage: true},
+		QuotaPerUnit:           500000, USDExchangeRate: 7.3,
+	}
+	for _, tc := range []struct {
+		quota int
+		want  string
+	}{{0, "0.000000"}, {50, "0.000730"}, {80, "0.001168"}, {common.MaxQuota, "31353.261246"}} {
+		view := ChatResponseBilling(display, "opaque id", &ChatSettlement{Quota: tc.quota, InputTokens: 35, OutputTokens: 15, CacheReadTokens: 10})
+		require.NotNil(t, view)
+		require.NotNil(t, view.AmountCNY)
+		assert.Equal(t, tc.want, *view.AmountCNY)
+		assert.Equal(t, "opaque id", view.RequestID)
+		require.NotNil(t, view.Usage)
+		assert.Equal(t, 10, view.Usage.CacheReadTokens)
+		assert.Equal(t, 35, *view.Usage.InputTokens)
+	}
+	pending, err := common.Marshal(ChatResponseBilling(display, "submit", nil))
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"request_id":"submit","settlement":"pending","amount_cny":null}`, string(pending))
+	assert.Nil(t, ChatResponseBilling(display, " ", &ChatSettlement{}))
+	assert.Nil(t, ChatResponseBilling(display, "submit", &ChatSettlement{Quota: -1}))
+	for _, bad := range []float64{math.NaN(), 0, -2, math.Inf(1), math.Inf(-1)} {
+		broken := display
+		broken.QuotaPerUnit = bad
+		assert.Nil(t, ChatResponseBilling(broken, "submit", &ChatSettlement{}))
+		broken = display
+		broken.USDExchangeRate = bad
+		assert.Nil(t, ChatResponseBilling(broken, "submit", nil))
+	}
+	display.IncludeUsage = false
+	display.USDExchangeRate = 1
+	display.QuotaPerUnit = 2000000
+	rounded := ChatResponseBilling(display, "submit", &ChatSettlement{Quota: 1})
+	require.NotNil(t, rounded)
+	assert.Equal(t, "0.000001", *rounded.AmountCNY)
+	assert.Nil(t, rounded.Usage)
+	display.Enabled = false
+	assert.Nil(t, ChatResponseBilling(display, "submit", &ChatSettlement{}))
 }

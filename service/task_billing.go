@@ -130,13 +130,13 @@ func taskAdjustFunding(task *model.Task, delta int) error {
 
 // taskAdjustTokenQuota 调整任务的令牌额度，delta > 0 表示扣费，delta < 0 表示退还。
 // 需要通过 resolveTokenKey 运行时获取 key（不从 PrivateData 中读取）。
-func taskAdjustTokenQuota(ctx context.Context, task *model.Task, delta int) {
+func taskAdjustTokenQuota(ctx context.Context, task *model.Task, delta int) bool {
 	if task.PrivateData.TokenId <= 0 || delta == 0 {
-		return
+		return true
 	}
 	tokenKey := resolveTokenKey(ctx, task.PrivateData.TokenId, task.TaskID)
 	if tokenKey == "" {
-		return
+		return false
 	}
 	var err error
 	if delta > 0 {
@@ -147,6 +147,7 @@ func taskAdjustTokenQuota(ctx context.Context, task *model.Task, delta int) {
 	if err != nil {
 		logger.LogWarn(ctx, common.LogText("failed to adjust token quota (delta=%d, task=%s): %s", delta, task.TaskID, err.Error()))
 	}
+	return err == nil
 }
 
 // taskBillingOther 从 task 的 BillingContext 构建日志 Other 字段。
@@ -193,11 +194,18 @@ func taskBillingOther(task *model.Task) *model.LogOther {
 // detail shows one "billable image count" regardless of the serving path. The
 // value is a host-validated count fact (at most dto.MaxImageN), never a quota.
 func setTaskImageCount(other *model.LogOther, value any) {
-	count, ok := value.(float64)
-	if !ok || count < 0 || count > float64(dto.MaxImageN) {
-		return
+	if count := TaskImageCount(value); count != nil {
+		other.SetPublic("image_count", *count)
 	}
-	other.SetPublic("image_count", common.QuotaRound(count))
+}
+
+// TaskImageCount projects only a host-validated task usage fact.
+func TaskImageCount(value any) *int {
+	count, ok := value.(float64)
+	if !ok || math.IsNaN(count) || count < 0 || count > float64(dto.MaxImageN) {
+		return nil
+	}
+	return common.GetPointer(common.QuotaRound(count))
 }
 
 // taskDeliveredInline reports whether the submitting HTTP request itself
@@ -262,23 +270,76 @@ func taskModelName(task *model.Task) string {
 	return task.Properties.OriginModelName
 }
 
+type taskAdjustmentState int
+
+const (
+	adjustmentFailed taskAdjustmentState = iota
+	adjustmentPartial
+	adjustmentFallback
+	adjustmentUnchanged
+	adjustmentSettled
+)
+
+type taskAdjustment struct {
+	state taskAdjustmentState
+	quota int
+}
+
+// At this point funding, if needed, has already moved. Confirmation is
+// best-effort. A failed merge must not prevent accounting or trigger a retry.
+func recordTaskAdjustment(ctx context.Context, task *model.Task, previous int, state taskAdjustmentState, imageCount *int) taskAdjustment {
+	changed := previous != task.Quota
+	if bc := task.PrivateData.BillingContext; bc != nil && bc.SubmissionFallback && state == adjustmentUnchanged {
+		state = adjustmentFallback
+	}
+	if task.PrivateData.BillingSettlement != nil && (state == adjustmentSettled || state == adjustmentUnchanged) {
+		err := task.ConfirmBilling(model.TaskBillingConfirmation{
+			Final: true, PreviousQuota: previous, ImageCount: imageCount,
+		})
+		if err == nil {
+			return taskAdjustment{state, task.Quota}
+		}
+		logger.LogWarn(ctx, common.LogText("failed to confirm task settlement, task %s: %v", task.TaskID, err))
+		state = adjustmentPartial
+	}
+	if changed {
+		if err := task.WriteAdjustedQuota(previous); err != nil {
+			logger.LogError(ctx, common.LogText("failed to write back the settled task quota, task %s: %s", task.TaskID, err.Error()))
+			state = adjustmentPartial
+		}
+	}
+	return taskAdjustment{state, task.Quota}
+}
+
 // RefundTaskQuota 统一的任务失败退款逻辑。
 // 当异步任务失败时，退还资金与令牌额度，并回减用户和渠道用量。
 // 返回资金来源是否已成功退还；失败时保留 quota，供显式重试或人工对账。
 func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool {
+	return refundTaskQuota(ctx, task, reason, false).state != adjustmentFailed
+}
+
+func refundTaskQuota(ctx context.Context, task *model.Task, reason string, fallback bool) taskAdjustment {
 	quota := task.Quota
+	state := adjustmentSettled
+	if fallback {
+		state = adjustmentFallback
+	} else if quota == 0 {
+		state = adjustmentUnchanged
+	}
 	if quota == 0 {
-		return true
+		return recordTaskAdjustment(ctx, task, quota, state, nil)
 	}
 
 	// 1. 退还资金来源（钱包或订阅）
 	if err := taskAdjustFunding(task, -quota); err != nil {
 		logger.LogWarn(ctx, common.LogText("failed to refund the funding source, task %s: %s", task.TaskID, err.Error()))
-		return false
+		return taskAdjustment{state: adjustmentFailed}
 	}
 
 	// 2. 退还令牌额度
-	taskAdjustTokenQuota(ctx, task, -quota)
+	if !taskAdjustTokenQuota(ctx, task, -quota) {
+		state = adjustmentPartial
+	}
 
 	// 3. 回减预扣时累计的用户和渠道用量，请求次数保持不变
 	model.UpdateUserUsedQuota(task.UserId, -quota)
@@ -302,10 +363,7 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	// 5. 资金退款完成后再清除持久化标记。
 	// 回写失败必须显式告警，避免漏掉潜在的重复退款风险。
 	task.Quota = 0
-	if err := task.UpdateQuota(); err != nil {
-		logger.LogError(ctx, common.LogText("refund succeeded but clearing the task quota failed, task %s: %s", task.TaskID, err.Error()))
-	}
-	return true
+	return recordTaskAdjustment(ctx, task, quota, state, nil)
 }
 
 // RecalculateTaskQuota 通用的异步差额结算。
@@ -313,16 +371,26 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 // reason 写入日志内容（例如按 token 重算或 adaptor 调整）。
 // clamps 可选：若计算 actualQuota 时发生额度饱和，将其记入日志 admin_info（仅管理员可见）。
 func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int, reason *common.Message, clamps ...*common.QuotaClamp) {
+	recalculateTaskQuota(ctx, task, actualQuota, reason, false, nil, clamps...)
+}
+
+func recalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int, reason *common.Message, fallback bool, imageCount *int, clamps ...*common.QuotaClamp) taskAdjustment {
 	if actualQuota < 0 {
-		return
+		return taskAdjustment{state: adjustmentFailed}
 	}
 	preConsumedQuota := task.Quota
 	quotaDelta := actualQuota - preConsumedQuota
+	state := adjustmentSettled
+	if fallback {
+		state = adjustmentFallback
+	} else if quotaDelta == 0 {
+		state = adjustmentUnchanged
+	}
 
 	if quotaDelta == 0 {
 		logger.LogInfo(ctx, common.LogText("task %s pre-consumed quota matches the actual quota (%s, %s)",
 			task.TaskID, logger.LogQuota(actualQuota), reason.Error()))
-		return
+		return recordTaskAdjustment(ctx, task, preConsumedQuota, state, imageCount)
 	}
 
 	logger.LogInfo(ctx, common.LogText("task %s settles the difference: delta=%s (actual %s, pre-consumed %s, %s)",
@@ -336,16 +404,16 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	// 调整资金来源
 	if err := taskAdjustFunding(task, quotaDelta); err != nil {
 		logger.LogError(ctx, common.LogText("failed to adjust funding for the difference, task %s: %s", task.TaskID, err.Error()))
-		return
+		return taskAdjustment{state: adjustmentFailed}
 	}
 
 	// 调整令牌额度
-	taskAdjustTokenQuota(ctx, task, quotaDelta)
+	if !taskAdjustTokenQuota(ctx, task, quotaDelta) {
+		state = adjustmentPartial
+	}
 
 	task.Quota = actualQuota
-	if err := task.UpdateQuota(); err != nil {
-		logger.LogError(ctx, common.LogText("failed to write back the settled task quota, task %s: %s", task.TaskID, err.Error()))
-	}
+	outcome := recordTaskAdjustment(ctx, task, preConsumedQuota, state, imageCount)
 
 	// 提交阶段已经累计过一次请求；结算阶段只调整最终用量。
 	model.UpdateUserUsedQuota(task.UserId, quotaDelta)
@@ -379,14 +447,20 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		Other:     other,
 		NodeName:  task.PrivateData.NodeName,
 	})
+	return outcome
 }
 
 // RecalculateTaskQuotaByTokens 根据实际 token 消耗重新计费（异步差额结算）。
 // 当任务成功且返回了 totalTokens 时，根据模型倍率和分组倍率重新计算实际扣费额度，
 // 与预扣费的差额进行补扣或退还。支持钱包和订阅计费来源。
 func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTokens int) bool {
+	handled, _ := recalculateTaskQuotaByTokens(ctx, task, totalTokens, false)
+	return handled
+}
+
+func recalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTokens int, fallback bool) (bool, taskAdjustment) {
 	if totalTokens <= 0 {
-		return false
+		return false, taskAdjustment{state: adjustmentFallback}
 	}
 
 	modelName := taskModelName(task)
@@ -395,7 +469,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 	modelRatio, hasRatioSetting, _ := ratio_setting.GetModelRatio(modelName)
 	// 只有配置了倍率(非固定价格)时才按 token 重新计费
 	if !hasRatioSetting || modelRatio <= 0 {
-		return false
+		return false, taskAdjustment{state: adjustmentFallback}
 	}
 
 	// 获取用户和组的倍率信息
@@ -407,7 +481,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		}
 	}
 	if group == "" {
-		return false
+		return false, taskAdjustment{state: adjustmentFallback}
 	}
 
 	groupRatio := ratio_setting.GetGroupRatio(group)
@@ -435,8 +509,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		"group_ratio":      fmt.Sprintf("%.2f", finalGroupRatio),
 		"other_multiplier": fmt.Sprintf("%.4f", otherMultiplier),
 	})
-	RecalculateTaskQuota(ctx, task, actualQuota, reason, clamp)
-	return true
+	return true, recalculateTaskQuota(ctx, task, actualQuota, reason, fallback, nil, clamp)
 }
 
 // EvaluateTaskCompletionUsage evaluates actual facts against the frozen task

@@ -143,6 +143,14 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 		return nil, types.NewOpenAIError(err, types.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError)
 	}
 
+	// The client gets an aggregated JSON object, even though the upstream
+	// response supplied text/event-stream headers.
+	if helper.ChatBilling(c) != nil {
+		if resp.Header == nil {
+			resp.Header = make(http.Header)
+		}
+		resp.Header.Set("Content-Type", "application/json; charset=utf-8")
+	}
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 	return usage, nil
 }
@@ -263,6 +271,12 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 	}
 
+	// The converter can synthesize a stop chunk on a truncated upstream.
+	// Track its actual terminal event independently of the accounting path.
+	var billingOutcome *relaycommon.RelayInfo
+	if billing := helper.ChatBilling(c); billing != nil {
+		billingOutcome = &relaycommon.RelayInfo{StreamStatus: billing.ResponsesStatus()}
+	}
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if streamErr != nil {
 			stopStream(sr, streamErr)
@@ -279,6 +293,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		if streamResp.Response != nil {
 			info.ObserveResponseModel(streamResp.Response.Model)
 		}
+		service.ObserveResponsesOutcome(billingOutcome, &streamResp)
 		if streamResp.Type == "response.error" || streamResp.Type == "response.failed" {
 			upstreamFailed = true
 			if streamResp.Response != nil {

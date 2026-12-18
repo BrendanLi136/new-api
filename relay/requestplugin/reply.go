@@ -74,26 +74,36 @@ func replyEndpoint(format types.RelayFormat, mode int, path string) bool {
 // checks do not cover, the response path stays as it is and the function
 // does nothing.
 func Reply(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo) func() {
+	CaptureResponse(c, format, info)
+	return CheckReply(c, format, info)
+}
+
+// CaptureResponse goes below any host response rewriting so report sees
+// exactly the bytes that reached the client, including the final stream tail.
+func CaptureResponse(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo) {
 	plan := planOf(c)
-	if plan == nil || info == nil {
-		return func() {}
+	if plan == nil || info == nil || format == types.RelayFormatOpenAIRealtime {
+		return
 	}
 	setting, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
-	group := requestGroup(c)
 	channelType := 0
 	if info.ChannelMeta != nil {
 		channelType = info.ChannelType
 	}
-	// The attempt's channel and settled group may bring report instances.
-	// Their capture goes below this check, so a report gets what the client
-	// got. A Realtime session reports each response itself.
-	if format != types.RelayFormatOpenAIRealtime {
-		plan.capture(c, group, info.OriginModelName, channelType, setting.RequestPlugins)
-	}
-	if !plan.replies || !replyEndpoint(format, info.RelayMode, c.Request.URL.Path) {
+	plan.capture(c, requestGroup(c), info.OriginModelName, channelType, setting.RequestPlugins)
+}
+
+func CheckReply(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo) func() {
+	plan := planOf(c)
+	if plan == nil || info == nil || !plan.replies || !replyEndpoint(format, info.RelayMode, c.Request.URL.Path) {
 		return func() {}
 	}
-	instances := plan.scope(StageReply, group, info.OriginModelName, channelType, setting.RequestPlugins)
+	setting, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+	channelType := 0
+	if info.ChannelMeta != nil {
+		channelType = info.ChannelType
+	}
+	instances := plan.scope(StageReply, requestGroup(c), info.OriginModelName, channelType, setting.RequestPlugins)
 	if len(instances) == 0 {
 		return func() {}
 	}
@@ -951,8 +961,13 @@ func (w *replyWriter) finishWhole() {
 		_, _ = w.ResponseWriter.Write(encoded)
 		return
 	}
-	if w.ResponseWriter.Header().Get("Content-Length") != "" {
-		w.ResponseWriter.Header().Set("Content-Length", strconv.Itoa(len(answer)))
+	header := w.ResponseWriter.Header()
+	hasLength := header.Get("Content-Length") != ""
+	if billing, ok := common.GetContextKey(w.c, constant.ContextKeyChatBillingWriter); ok && billing != nil && !bytes.Equal(body, answer) {
+		service.PrivateBillingHeaders(header)
+	}
+	if hasLength {
+		header.Set("Content-Length", strconv.Itoa(len(answer)))
 	}
 	w.ResponseWriter.WriteHeader(status)
 	_, _ = w.ResponseWriter.Write(answer)
@@ -960,6 +975,9 @@ func (w *replyWriter) finishWhole() {
 
 // stopError is the error the client gets for the stop, and logs a failure.
 func (w *replyWriter) stopError() *types.NewAPIError {
+	if billing, ok := common.GetContextKeyType[interface{ StopBillingReply() }](w.c, constant.ContextKeyChatBillingWriter); ok {
+		billing.StopBillingReply()
+	}
 	stop := w.check.stop
 	var apiErr *types.NewAPIError
 	if stop.failed {

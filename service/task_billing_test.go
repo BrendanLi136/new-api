@@ -1441,7 +1441,7 @@ func TestSettle_PerCallBilling_SkipsAdaptorAdjust(t *testing.T) {
 	adaptor := &mockAdaptor{adjustReturn: 2000}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}
 
-	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	settled, _ := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
 
 	// Per-call: no adjustment despite adaptor returning 2000
 	assert.False(t, settled)
@@ -1469,7 +1469,7 @@ func TestSettle_PerCallBilling_SkipsTotalTokens(t *testing.T) {
 	adaptor := &mockAdaptor{adjustReturn: 0}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, TotalTokens: 9999}
 
-	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	settled, _ := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
 
 	// Per-call: no recalculation by tokens
 	assert.False(t, settled)
@@ -1498,7 +1498,7 @@ func TestSettle_NonPerCallBilling_AppliesAdaptorAdjustment(t *testing.T) {
 	adaptor := &mockAdaptor{adjustReturn: adaptorQuota}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}
 
-	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	settled, _ := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
 
 	// Non-per-call: adaptor adjustment applies (refund 2000)
 	assert.True(t, settled)
@@ -1529,7 +1529,7 @@ func TestSettle_TieredEvaluationFailureKeepsPreConsumedCharge(t *testing.T) {
 		TaskUsageBilling: true,
 	}
 
-	settled := settleTaskBillingOnComplete(ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusFailure})
+	settled, _ := settleTaskBillingOnComplete(ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusFailure})
 
 	assert.True(t, settled)
 	assert.Equal(t, preConsumed, task.Quota)
@@ -1559,7 +1559,7 @@ func TestSettle_TieredFailureReturnsFalseForCallerRefund(t *testing.T) {
 		EstimatedTier:    "base",
 	}
 
-	settled := settleTaskBillingOnComplete(
+	settled, _ := settleTaskBillingOnComplete(
 		ctx,
 		&mockAdaptor{adjustReturn: 1},
 		task,
@@ -1596,7 +1596,7 @@ func TestSettle_TieredSuccessStillRecomputes(t *testing.T) {
 		EstimatedTier:    "base",
 	}
 
-	settled := settleTaskBillingOnComplete(
+	settled, _ := settleTaskBillingOnComplete(
 		ctx,
 		&mockAdaptor{adjustReturn: 1},
 		task,
@@ -1669,7 +1669,7 @@ func TestSettle_TieredUsageFactsMergeCompletionOverSubmission(t *testing.T) {
 				EstimatedTier:    "base",
 			}
 
-			settled := settleTaskBillingOnComplete(
+			settled, _ := settleTaskBillingOnComplete(
 				context.Background(),
 				&mockAdaptor{},
 				task,
@@ -1718,7 +1718,7 @@ func TestSettle_TieredSnapshotWriteBackUsesSettledFactsAndMatchedTier(t *testing
 		EstimatedTier:    "720P",
 	}
 
-	settled := settleTaskBillingOnComplete(
+	settled, _ := settleTaskBillingOnComplete(
 		context.Background(),
 		&mockAdaptor{},
 		task,
@@ -1794,7 +1794,7 @@ func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 			seedChannel(t, channelID)
 
 			task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
-			settled := settleTaskBillingOnComplete(
+			settled, _ := settleTaskBillingOnComplete(
 				context.Background(),
 				&mockAdaptor{},
 				task,
@@ -1808,5 +1808,124 @@ func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 			assert.Equal(t, testCase.wantSettled, settled)
 			assert.Equal(t, testCase.wantQuota, task.Quota)
 		})
+	}
+}
+
+func TestTerminalTaskBillingEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                                string
+		failure, perCall, rejected, missingToken, missingFunding, failMerge bool
+		submissionFallback                                                  bool
+		actual, want                                                        int
+		confirmed                                                           bool
+	}{
+		{name: "per call", perCall: true, actual: 20, want: 100, confirmed: true},
+		{name: "no applicable adjustment", want: 100, confirmed: true},
+		{name: "zero difference", actual: 100, want: 100, confirmed: true},
+		{name: "supplement", actual: 150, want: 150, confirmed: true},
+		{name: "partial refund", actual: 80, want: 80, confirmed: true},
+		{name: "full refund", failure: true, perCall: true, want: 0, confirmed: true},
+		{name: "failed generation with billed usage", failure: true, actual: 50, want: 50, confirmed: true},
+		{name: "invalid completion usage", rejected: true, want: 100},
+		{name: "invalid submit usage cannot confirm the reserved amount", submissionFallback: true, perCall: true, want: 100},
+		{name: "rejected hook keeps original refund", rejected: true, failure: true, want: 0},
+		{name: "missing token after funding", missingToken: true, actual: 80, want: 80},
+		{name: "missing token during refund", missingToken: true, failure: true, want: 0},
+		{name: "funding failed", missingFunding: true, actual: 130, want: 100},
+		{name: "evidence failed after funding", failMerge: true, actual: 80, want: 80},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			const id = 607
+			seedUser(t, id, 900)
+			seedToken(t, id, id, "task-display-token", 900)
+			seedChannel(t, id)
+			seedChargedAccounting(t, id, id, id, 100, 1)
+			task := makeTask(id, id, 100, id, BillingSourceWallet, 0)
+			task.PrivateData.BillingContext.PerCallBilling = tc.perCall
+			task.PrivateData.BillingContext.SubmissionFallback = tc.submissionFallback
+			task.PrivateData.BillingSettlement = &model.TaskBillingSettlement{Version: 1, SubmissionConfirmed: true, QuotaPerUnit: "500000", USDExchangeRate: "7.3"}
+			if tc.missingToken {
+				task.PrivateData.TokenId = id + 1
+			}
+			if tc.missingFunding {
+				task.PrivateData.BillingSource = BillingSourceSubscription
+				task.PrivateData.SubscriptionId = id
+			}
+			task.Status = model.TaskStatusSuccess
+			if tc.failure {
+				task.Status = model.TaskStatusFailure
+			}
+			require.NoError(t, model.DB.Create(task).Error)
+			if tc.failMerge {
+				const name = "test:fail_billing_confirmation"
+				require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
+					if cols, ok := tx.Statement.Dest.(map[string]any); ok && cols["private_data"] != nil {
+						tx.AddError(assert.AnError)
+					}
+				}))
+				t.Cleanup(func() { require.NoError(t, model.DB.Callback().Update().Remove(name)) })
+			}
+			finalizeTerminalTask(t.Context(), &mockAdaptor{adjustReturn: tc.actual}, task, &relaycommon.TaskInfo{Status: string(task.Status), UsageRejected: tc.rejected})
+			var stored model.Task
+			require.NoError(t, model.DB.First(&stored, task.ID).Error)
+			assert.Equal(t, tc.want, stored.Quota)
+			saved := stored.PrivateData.BillingSettlement
+			require.NotNil(t, saved)
+			if tc.confirmed {
+				require.NotNil(t, saved.FinalQuota)
+				assert.Equal(t, tc.want, *saved.FinalQuota)
+				assert.Equal(t, task.Status, saved.FinalStatus)
+			} else {
+				assert.Nil(t, saved.FinalQuota)
+				assert.Empty(t, saved.FinalStatus)
+			}
+			assert.Equal(t, 1000-tc.want, getUserQuota(t, id))
+			used, requests := getUserUsageAccounting(t, id)
+			assert.Equal(t, tc.want, used)
+			assert.Equal(t, 1, requests)
+			assert.EqualValues(t, tc.want, getChannelUsedQuota(t, id))
+			if tc.missingToken {
+				assert.Equal(t, 900, getTokenRemainQuota(t, id))
+			} else {
+				assert.Equal(t, 1000-tc.want, getTokenRemainQuota(t, id))
+			}
+			if tc.want != 100 {
+				assert.EqualValues(t, 1, countLogs(t))
+			} else {
+				assert.Zero(t, countLogs(t))
+			}
+		})
+	}
+}
+
+func TestTaskBillingImageUsageComesFromCompletion(t *testing.T) {
+	truncate(t)
+	const expr = `tier("images", u("image_count"))`
+	for _, count := range []any{nil, float64(2)} {
+		task := makeTask(1, 0, 2, 1, BillingSourceWallet, 0)
+		task.Status = model.TaskStatusSuccess
+		task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{
+			ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), ExprVersion: 1, GroupRatio: 1, QuotaPerUnit: 1,
+			UsageFacts: map[string]any{"image_count": float64(2)}, TaskUsageBilling: true,
+		}
+		task.PrivateData.BillingSettlement = &model.TaskBillingSettlement{Version: 1, SubmissionConfirmed: true, QuotaPerUnit: "1", USDExchangeRate: "7.3"}
+		require.NoError(t, model.DB.Create(task).Error)
+		facts := map[string]any{}
+		if count != nil {
+			facts["image_count"] = count
+		}
+		finalizeTerminalTask(t.Context(), &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: facts})
+		var stored model.Task
+		require.NoError(t, model.DB.First(&stored, task.ID).Error)
+		saved := stored.PrivateData.BillingSettlement
+		require.NotNil(t, saved.FinalQuota)
+		assert.Equal(t, 2, *saved.FinalQuota)
+		if count == nil {
+			assert.Nil(t, saved.ImageCount, "the submission estimate is not a measured image count")
+		} else {
+			require.NotNil(t, saved.ImageCount)
+			assert.Equal(t, 2, *saved.ImageCount)
+		}
 	}
 }

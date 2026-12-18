@@ -228,8 +228,13 @@ func (a *TaskAdaptor) ExtractUsageFactsValidated(c *gin.Context, info *relaycomm
 }
 
 func (a *TaskAdaptor) AdjustBillingOnSubmit(info *relaycommon.RelayInfo, taskData []byte) map[string]float64 {
+	ratios, _ := a.AdjustBillingOnSubmitValidated(info, taskData)
+	return ratios
+}
+
+func (a *TaskAdaptor) AdjustBillingOnSubmitValidated(info *relaycommon.RelayInfo, taskData []byte) (map[string]float64, error) {
 	if a.keepReservation {
-		return nil
+		return nil, nil
 	}
 	var data any
 	if err := common.Unmarshal(taskData, &data); err != nil {
@@ -238,9 +243,9 @@ func (a *TaskAdaptor) AdjustBillingOnSubmit(info *relaycommon.RelayInfo, taskDat
 	ratios, err := a.usageRatios(context.Background(), []string{info.UpstreamModelName, info.OriginModelName}, "extractUsageOnSubmit", a.submitContext(nil, info), data)
 	if err != nil {
 		a.logRejectedUsage("extractUsageOnSubmit", err)
-		return nil
+		return nil, err
 	}
-	return ratios
+	return ratios, nil
 }
 
 func (a *TaskAdaptor) AdjustBillingOnComplete(task *model.Task, result *relaycommon.TaskInfo) int {
@@ -249,6 +254,7 @@ func (a *TaskAdaptor) AdjustBillingOnComplete(task *model.Task, result *relaycom
 	}
 	facts, rejected, err := a.callCompletionUsage(context.Background(), jsonValue(task), jsonValue(result))
 	if err != nil || rejected != nil {
+		result.UsageRejected = true
 		return 0
 	}
 	if task == nil {
@@ -635,11 +641,13 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	task.PrivateData.PluginState = pluginState
 	ctx, err := a.queryContext(task, info.ApiKey, info.ChannelBaseUrl, info.ChannelSetting.Proxy)
 	if err != nil {
+		immediate.UsageRejected = true
 		logger.LogWarn(c, common.LogText("task plugin %s completion context failed; retaining reserved quota: %v", a.plugin.Meta.Key, err))
 		return response, nil
 	}
 	facts, rejected, err := a.callCompletionUsage(c.Request.Context(), ctx, jsonValue(immediate), parsed.TaskData)
 	if err != nil {
+		immediate.UsageRejected = true
 		logger.LogWarn(c, common.LogText("task plugin %s completion usage failed; retaining reserved quota: %v", a.plugin.Meta.Key, err))
 		return response, nil
 	}
@@ -647,6 +655,7 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		rejected = a.applyCompletionUsageFacts(immediate, facts, info.UpstreamModelName, info.OriginModelName)
 	}
 	if rejected != nil {
+		immediate.UsageRejected = true
 		logger.LogWarn(c, common.LogText("task plugin %s completion usage rejected; retaining reserved quota: %v", a.plugin.Meta.Key, rejected))
 	}
 	return response, nil
@@ -906,7 +915,8 @@ func (a *TaskAdaptor) ParseBatchResult(tasks []*model.Task, resp *http.Response,
 				}
 			}
 			facts, rejected, hookErr := a.callCompletionUsage(context.Background(), itemCtx, jsonValue(&info), usageBody)
-			if hookErr == nil && rejected == nil {
+			info.UsageRejected = hookErr != nil || rejected != nil
+			if !info.UsageRejected {
 				upstreamModel, _ := itemCtx["upstreamModel"].(string)
 				originModel, _ := itemCtx["model"].(string)
 				a.applyCompletionUsageFacts(&info, facts, upstreamModel, originModel)
@@ -973,7 +983,8 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 	// units here so the host settlement path can consume them from TaskInfo.
 	if a.hasHook(context.Background(), "extractUsageOnComplete") {
 		facts, rejected, hookErr := a.callCompletionUsage(context.Background(), ctx, jsonValue(result), input)
-		if hookErr == nil && rejected == nil {
+		result.UsageRejected = hookErr != nil || rejected != nil
+		if !result.UsageRejected {
 			upstreamModel, _ := ctx["upstreamModel"].(string)
 			originModel, _ := ctx["model"].(string)
 			a.applyCompletionUsageFacts(result, facts, upstreamModel, originModel)
@@ -1007,6 +1018,7 @@ func (a *TaskAdaptor) callCompletionUsage(ctx context.Context, args ...any) (fac
 func (a *TaskAdaptor) applyCompletionUsageFacts(result *relaycommon.TaskInfo, facts any, models ...string) error {
 	values, err := a.validatedCompletionUsageFacts(facts, models...)
 	if err != nil {
+		result.UsageRejected = true
 		a.logRejectedUsage("extractUsageOnComplete", err)
 		return err
 	}

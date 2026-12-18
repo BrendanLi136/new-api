@@ -28,6 +28,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
@@ -87,14 +88,15 @@ func structuredTaskUpstreamError(resp *http.Response) *dto.TaskUpstreamError {
 }
 
 type TaskSubmitResult struct {
-	UpstreamTaskID string
-	TaskData       []byte
-	ClientResponse any
-	Platform       constant.TaskPlatform
-	Quota          int
-	Immediate      *relaycommon.TaskInfo
-	PluginState    []byte
-	//PerCallPrice   types.PriceData
+	UpstreamTaskID  string
+	TaskData        []byte
+	ClientResponse  any
+	Platform        constant.TaskPlatform
+	Quota           int
+	Immediate       *relaycommon.TaskInfo
+	PluginState     []byte
+	BillingFallback bool
+	FinalImageCount *int
 }
 
 // ResolveOriginTask 处理基于已有任务的提交（remix / continuation）：
@@ -469,27 +471,43 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 
 	// 11. 提交后计费调整：让适配器根据上游实际返回调整 OtherRatios
 	finalQuota := info.PriceData.Quota
+	var finalImageCount *int
+	billingFallback := parsed.Immediate != nil && parsed.Immediate.UsageRejected
 	if parsed.Immediate != nil && parsed.Immediate.Status == model.TaskStatusFailure {
 		finalQuota = 0
 	} else if snap := info.TieredBillingSnapshot; snap != nil {
 		if parsed.Immediate != nil && parsed.Immediate.Status == model.TaskStatusSuccess && len(parsed.Immediate.UsageFacts) > 0 {
 			settlement, facts, err := service.EvaluateTaskCompletionUsage(snap, parsed.Immediate.UsageFacts)
 			if err != nil {
+				billingFallback = true
 				logger.LogWarn(c, common.LogText("task immediate usage settlement failed; retaining reserved quota: %v", err))
 			} else {
 				finalQuota = settlement.ActualQuotaAfterGroup
+				finalImageCount = service.TaskImageCount(parsed.Immediate.UsageFacts["image_count"])
 				snap.UsageFacts = facts
 				snap.EstimatedTier = settlement.MatchedTier
 				noteTaskQuotaClamp(info, settlement.Clamp)
 			}
 		}
 	} else {
-		if adjustedRatios := adaptor.AdjustBillingOnSubmit(info, parsed.TaskData); len(adjustedRatios) > 0 {
+		var adjustedRatios map[string]float64
+		if provider, ok := adaptor.(channel.TaskSubmitBillingProvider); ok {
+			adjustedRatios, err = provider.AdjustBillingOnSubmitValidated(info, parsed.TaskData)
+			billingFallback = billingFallback || err != nil
+		} else {
+			adjustedRatios = adaptor.AdjustBillingOnSubmit(info, parsed.TaskData)
+		}
+		if len(adjustedRatios) > 0 {
 			if adjustedQuota, ok := recalcQuotaFromRatios(info, adjustedRatios); ok {
 				// 基于调整后的 ratios 重新计算 quota
 				finalQuota = adjustedQuota
+				if count, exists := adjustedRatios["image_count"]; exists {
+					finalImageCount = service.TaskImageCount(count)
+				}
 				info.PriceData.ReplaceOtherRatios(adjustedRatios)
 				info.PriceData.Quota = finalQuota
+			} else {
+				billingFallback = true
 			}
 		}
 	}
@@ -497,13 +515,15 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	info.PriceData.Quota = finalQuota
 
 	return &TaskSubmitResult{
-		UpstreamTaskID: parsed.UpstreamTaskID,
-		TaskData:       parsed.TaskData,
-		ClientResponse: parsed.ClientResponse,
-		Platform:       platform,
-		Quota:          finalQuota,
-		Immediate:      parsed.Immediate,
-		PluginState:    parsed.PluginState,
+		UpstreamTaskID:  parsed.UpstreamTaskID,
+		TaskData:        parsed.TaskData,
+		ClientResponse:  parsed.ClientResponse,
+		Platform:        platform,
+		Quota:           finalQuota,
+		Immediate:       parsed.Immediate,
+		PluginState:     parsed.PluginState,
+		BillingFallback: billingFallback,
+		FinalImageCount: finalImageCount,
 	}, nil
 }
 
@@ -563,6 +583,7 @@ func RelayTaskFetch(c *gin.Context, relayMode int) (taskResp *dto.TaskError) {
 }
 
 func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *dto.TaskError) {
+	display := operation_setting.GetResponseBilling()
 	taskId := c.Param("task_id")
 	if taskId == "" {
 		taskId = c.GetString("task_id")
@@ -579,55 +600,82 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 		return
 	}
 
-	isOpenAIVideoAPI := strings.HasPrefix(c.Request.RequestURI, "/v1/videos/")
+	path := c.Request.URL.Path
+	isOpenAIVideoAPI := strings.HasPrefix(path, "/v1/videos/")
 
-	// Gemini/Vertex 支持实时查询：用户 fetch 时直接从上游拉取最新状态
-	if realtimeResp := tryRealtimeFetch(originTask, isOpenAIVideoAPI); len(realtimeResp) > 0 {
-		respBody = realtimeResp
-		return
+	// A local poll may lose its CAS, or may have written status but not yet
+	// adjusted quota. Render both the result and its charge from the same row.
+	format, refreshed := tryRealtimeFetch(originTask, isOpenAIVideoAPI)
+	if refreshed && originTask.PrivateData.BillingSettlement != nil {
+		originTask, exist, err = model.GetByTaskId(userId, taskId)
+		if err != nil {
+			return nil, service.TaskErrorWrapper(err, "get_task_failed", http.StatusInternalServerError)
+		}
+		if !exist || !originTask.ResultRetrievable() {
+			return nil, service.TaskErrorWrapperLocal(errors.New("task_not_exist"), "task_not_exist", http.StatusBadRequest)
+		}
+		if format != "" && originTask.Status.Terminal() {
+			format = detectVideoFormat(originTask.Data)
+		}
 	}
 
-	// OpenAI Video API 格式: 走各 adaptor 的 ConvertToOpenAIVideo
 	if isOpenAIVideoAPI {
 		adaptor := GetTaskAdaptor(originTask.Platform)
 		if adaptor == nil {
 			taskResp = service.TaskErrorWrapperLocal(fmt.Errorf("invalid channel id: %d", originTask.ChannelId), "invalid_channel_id", http.StatusBadRequest)
 			return
 		}
-		if converter, ok := adaptor.(channel.OpenAIVideoConverter); ok {
-			openAIVideoData, err := converter.ConvertToOpenAIVideo(originTask)
-			if err != nil {
-				taskResp = service.TaskErrorWrapper(err, "convert_to_openai_video_failed", http.StatusInternalServerError)
-				return
-			}
-			respBody = openAIVideoData
-			return
+		converter, ok := adaptor.(channel.OpenAIVideoConverter)
+		if !ok {
+			return nil, service.TaskErrorWrapperLocal(fmt.Errorf("not_implemented:%s", originTask.Platform), "not_implemented", http.StatusNotImplemented)
 		}
-		taskResp = service.TaskErrorWrapperLocal(fmt.Errorf("not_implemented:%s", originTask.Platform), "not_implemented", http.StatusNotImplemented)
-		return
+		respBody, err = converter.ConvertToOpenAIVideo(originTask)
+		if err != nil {
+			return nil, service.TaskErrorWrapper(err, "convert_to_openai_video_failed", http.StatusInternalServerError)
+		}
+	} else {
+		var data any
+		if format != "" {
+			data = map[string]any{
+				"error": nil, "format": format, "metadata": nil,
+				"status":  mapTaskStatusToSimple(originTask.Status),
+				"task_id": originTask.TaskID, "url": originTask.GetResultURL(),
+			}
+		} else {
+			data = TaskModel2Dto(originTask)
+		}
+		respBody, err = common.Marshal(dto.TaskResponse[any]{Code: "success", Data: data})
+		if err != nil {
+			return nil, service.TaskErrorWrapper(err, "marshal_response_failed", http.StatusInternalServerError)
+		}
 	}
-
-	// 通用 TaskDto 格式
-	respBody, err = common.Marshal(dto.TaskResponse[any]{
-		Code: "success",
-		Data: TaskModel2Dto(originTask),
-	})
-	if err != nil {
-		taskResp = service.TaskErrorWrapper(err, "marshal_response_failed", http.StatusInternalServerError)
+	if display.Enabled && c.Request.Method == http.MethodGet &&
+		(path == "/v1/videos/"+taskId || path == "/v1/video/generations/"+taskId) {
+		view := service.TaskResponseBilling(c, display, originTask)
+		obj := service.ParseBillingObject(respBody)
+		if view != nil || obj.Changed {
+			service.PrivateBillingHeaders(c.Writer.Header())
+			respBody = obj.WithBilling(view)
+		}
 	}
 	return
 }
 
-// tryRealtimeFetch 尝试从上游实时拉取 Gemini/Vertex 任务状态。
-// 仅当渠道类型为 Gemini 或 Vertex 时触发；其他渠道或出错时返回 nil。
-// 当非 OpenAI Video API 时，还会构建自定义格式的响应体。
-func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
+// tryRealtimeFetch returns the custom Gemini/Vertex presentation format and
+// whether an attempted refresh requires a fresh persisted snapshot.
+func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) (format string, refreshed bool) {
 	channelModel, err := model.GetChannelById(task.ChannelId, true)
 	if err != nil {
-		return nil
+		return "", false
 	}
 	if channelModel.Type != constant.ChannelTypeVertexAi && channelModel.Type != constant.ChannelTypeGemini {
-		return nil
+		return "", false
+	}
+	if task.PrivateData.BillingSettlement != nil && task.Status.Terminal() {
+		if !isOpenAIVideoAPI {
+			format = detectVideoFormat(task.Data)
+		}
+		return format, false
 	}
 
 	baseURL := constant.GetChannelBaseURL(channelModel.Type)
@@ -637,7 +685,7 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 	proxy := channelModel.GetSetting().Proxy
 	adaptor := GetTaskAdaptor(constant.TaskPlatform(strconv.Itoa(channelModel.Type)))
 	if adaptor == nil {
-		return nil
+		return "", false
 	}
 	adaptor.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
 		ChannelType:     channelModel.Type,
@@ -650,17 +698,17 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 
 	resp, err := adaptor.FetchTask(baseURL, channelModel.Key, task, proxy)
 	if err != nil || resp == nil {
-		return nil
+		return "", true
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil
+		return "", true
 	}
 
 	ti, err := adaptor.ParseTaskResult(task, resp, body)
 	if err != nil || ti == nil {
-		return nil
+		return "", true
 	}
 
 	snap := task.Snapshot()
@@ -690,30 +738,14 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		}
 
 		if !snap.Equal(task.Snapshot()) {
-			_, _ = task.UpdateWithStatus(snap.Status)
+			_, _ = task.UpdateFromSnapshot(snap)
 		}
 	}
 
-	// OpenAI Video API 由调用者的 ConvertToOpenAIVideo 分支处理
-	if isOpenAIVideoAPI {
-		return nil
+	if !isOpenAIVideoAPI {
+		format = detectVideoFormat(body)
 	}
-
-	// 非 OpenAI Video API: 构建自定义格式响应
-	format := detectVideoFormat(body)
-	out := map[string]any{
-		"error":    nil,
-		"format":   format,
-		"metadata": nil,
-		"status":   mapTaskStatusToSimple(task.Status),
-		"task_id":  task.TaskID,
-		"url":      task.GetResultURL(),
-	}
-	respBody, _ := common.Marshal(dto.TaskResponse[any]{
-		Code: "success",
-		Data: out,
-	})
-	return respBody
+	return format, true
 }
 
 // detectVideoFormat 从 Gemini/Vertex 原始响应中探测视频格式

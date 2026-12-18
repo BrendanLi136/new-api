@@ -178,7 +178,10 @@ func FlushWriter(c *gin.Context) (err error) {
 	// Gin's http.Flusher wrapper discards the underlying FlushError result.
 	// Flush wrappers first so their buffers are preserved, then surface any
 	// stored write error from an error-aware writer underneath them.
-	var writer http.ResponseWriter = c.Writer
+	return streamFlushError(c.Writer)
+}
+
+func streamFlushError(writer http.ResponseWriter) error {
 	for {
 		if flusher, ok := writer.(interface{ FlushError() error }); ok {
 			return flusher.FlushError()
@@ -198,7 +201,7 @@ func requestContextDone(c *gin.Context) bool {
 
 func SetEventStreamHeaders(c *gin.Context) {
 	// 检查是否已经设置过头部
-	if _, exists := c.Get("event_stream_headers_set"); exists {
+	if c.GetBool("event_stream_headers_set") {
 		return
 	}
 
@@ -210,7 +213,11 @@ func SetEventStreamHeaders(c *gin.Context) {
 	c.Writer.Header().Set("Connection", "keep-alive")
 	c.Writer.Header().Set("Transfer-Encoding", "chunked")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
-	c.Writer = &streamResponseWriter{ResponseWriter: c.Writer}
+	writer := &streamResponseWriter{ResponseWriter: c.Writer}
+	if billing := ChatBilling(c); billing != nil {
+		billing.beginStream(writer)
+	}
+	c.Writer = writer
 }
 
 func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
@@ -293,6 +300,9 @@ func ObjectData(c *gin.Context, object any) error {
 }
 
 func Done(c *gin.Context) {
+	if billing := ChatBilling(c); billing != nil {
+		billing.allowDone = true
+	}
 	_ = StringData(c, "[DONE]")
 }
 

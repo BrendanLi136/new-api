@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
@@ -22,6 +23,9 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -190,10 +194,13 @@ func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
 }
 
 func TestExecuteTaskSubmissionSettlementFailureStaysDurableAndWritesNothing(t *testing.T) {
+	enableResponseBilling(t)
 	events := make([]string, 0, 3)
 	database := setupTaskSubmissionDatabase(t, true, &events)
 	billing := &taskSubmissionTestBilling{events: &events, settleErr: errors.New("settlement failed")}
 	c := taskSubmissionTestContext()
+	c.Request.URL.Path = "/v1/tasks/render"
+	c.Set(common.RequestIdKey, "failed-charge")
 	info := taskSubmissionRelayInfo(billing)
 
 	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
@@ -211,6 +218,11 @@ func TestExecuteTaskSubmissionSettlementFailureStaysDurableAndWritesNothing(t *t
 	var count int64
 	require.NoError(t, database.Model(&model.Task{}).Where("task_id = ?", "task_public").Count(&count).Error)
 	assert.Equal(t, int64(1), count)
+	var task model.Task
+	require.NoError(t, database.First(&task).Error)
+	require.NotNil(t, task.PrivateData.BillingSettlement)
+	assert.False(t, task.PrivateData.BillingSettlement.SubmissionConfirmed)
+	assert.Nil(t, task.PrivateData.BillingSettlement.FinalQuota)
 	assert.False(t, c.Writer.Written())
 }
 
@@ -514,11 +526,14 @@ func taskSubmissionRelayInfo(billing relaycommon.BillingSettler) *relaycommon.Re
 func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.DatabaseType) {
 	t.Helper()
 	dialect := common.DatabaseType(os.Getenv("TEST_TASK_DB_DIALECT"))
+	prefix := fmt.Sprintf("tsubmit_%d_", time.Now().UnixNano())
 	var driver gorm.Dialector
 	switch dialect {
 	case "", common.DatabaseTypeSQLite:
 		dialect = common.DatabaseTypeSQLite
-		driver = sqlite.Open(":memory:")
+		// Both confirmation writers and the nested subscription refund
+		// transaction need independent connections to the same test database.
+		driver = sqlite.Open("file:" + prefix + "?mode=memory&cache=shared")
 	case common.DatabaseTypeMySQL:
 		require.NotEmpty(t, os.Getenv("TEST_MYSQL_DSN"))
 		driver = mysql.Open(os.Getenv("TEST_MYSQL_DSN"))
@@ -528,14 +543,11 @@ func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.Data
 	default:
 		t.Fatalf("unsupported test dialect %q", dialect)
 	}
-	db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: fmt.Sprintf("tsubmit_%d_", time.Now().UnixNano())}})
+	db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: prefix}})
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
-	if dialect == common.DatabaseTypeSQLite {
-		// SQLite :memory: databases are private to each connection.
-		sqlDB.SetMaxOpenConns(1)
-	}
+	sqlDB.SetMaxOpenConns(4)
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	require.NoError(t, db.AutoMigrate(models...))
 	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(models...)) })
@@ -564,22 +576,41 @@ func setupTaskBillingDatabase(t *testing.T) *gorm.DB {
 	)
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+	// Keep asynchronous performance samples from reading the Redis flag
+	// while this fixture restores it during cleanup.
+	metrics := config.GlobalConfig.Get("perf_metrics_setting").(*perf_metrics_setting.PerfMetricsSetting)
+	oldMetrics := metrics.Enabled
+	metrics.Enabled = false
+	oldReminders := common.QuotaRemindEnabled
+	common.QuotaRemindEnabled = false
 	oldRedis, oldMemory, oldBatch, oldConsume, oldExport := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
 	model.DB, model.LOG_DB = db, db
 	common.SetDatabaseTypes(dialect, dialect)
 	common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = false, false, false, true, false
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.QuotaRemindEnabled = oldReminders
 		common.SetDatabaseTypes(oldMain, oldLog)
 		common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = oldRedis, oldMemory, oldBatch, oldConsume, oldExport
+		metrics.Enabled = oldMetrics
 		_ = model.PurgeSubscriptionPlanCache()
 	})
 
 	return db
 }
 
+func enableResponseBilling(t *testing.T) *operation_setting.ResponseBillingSetting {
+	t.Helper()
+	settings := config.GlobalConfig.Get("response_billing").(*operation_setting.ResponseBillingSetting)
+	previous := *settings
+	t.Cleanup(func() { *settings = previous })
+	settings.Enabled, settings.IncludeUsage = true, true
+	return settings
+}
+
 func TestImmediateTaskSettlementDatabase(t *testing.T) {
 	db := setupTaskBillingDatabase(t)
+	enableResponseBilling(t)
 	const expression = `u("units") == 7 ? tier("missing", u("missing") * 1.0) : u("units") == 8 ? tier("invalid", -1.0) : u("units") > 3 ? tier("bulk", u("units") * 0.01) : tier("small", u("units") * 0.01)`
 	withTieredBillingConfig(t, map[string]string{"document-model": "tiered_expr"}, map[string]string{"document-model": expression})
 	const source = `
@@ -621,6 +652,8 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 			ch := model.Channel{Name: "test provider", Type: constant.ChannelTypeTaskPlugin}
 			require.NoError(t, db.Create(&ch).Error)
 			c := taskSubmissionTestContext()
+			c.Request.URL.Path = "/v1/tasks/generic-settlement"
+			c.Set(common.RequestIdKey, "submit-immediate")
 			c.Set("group", "default")
 			c.Set("username", user.Username)
 			c.Set("task_request", map[string]any{"model": "document-model"})
@@ -648,6 +681,25 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 			require.NoError(t, db.Where("task_id = ?", info.PublicTaskID).First(&stored).Error)
 			assert.Equal(t, want, stored.Quota)
 			assert.Equal(t, model.TaskStatus(tc.status), stored.Status)
+			saved := stored.PrivateData.BillingSettlement
+			require.NotNil(t, saved)
+			assert.True(t, saved.SubmissionConfirmed)
+			require.NotNil(t, outcome.Billing)
+			assert.Equal(t, "submit-immediate", outcome.Billing.RequestID)
+			assert.Equal(t, info.PublicTaskID, outcome.Billing.TaskID)
+			switch tc.name {
+			case "invalid usage", "expression failure", "negative result":
+				assert.Nil(t, saved.FinalQuota)
+				assert.Equal(t, "pending", outcome.Billing.Settlement)
+				assert.Nil(t, outcome.Billing.AmountCNY)
+			default:
+				require.NotNil(t, saved.FinalQuota)
+				assert.Equal(t, want, *saved.FinalQuota)
+				assert.Equal(t, stored.Status, saved.FinalStatus)
+				assert.Equal(t, "settled", outcome.Billing.Settlement)
+				require.NotNil(t, outcome.Billing.AmountCNY)
+				assert.Equal(t, fmt.Sprintf("%.6f", tc.count*0.073), *outcome.Billing.AmountCNY)
+			}
 			assert.Positive(t, stored.FinishTime)
 			assert.Equal(t, float64(4), info.TieredBillingSnapshot.EstimatedQuotaBeforeGroup/(0.01*common.QuotaPerUnit))
 			if tc.status == "SUCCESS" {
@@ -731,11 +783,6 @@ export function parseTaskResult(){return {status:"SUCCESS"};}
 		{"subscription retry succeeds and settles idempotently", 1, 200, "subscription_only", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.billingPref == "subscription_only" && tc.status != 200 && common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-				// model.RefundSubscriptionPreConsume opens a nested DB.Transaction,
-				// which deadlocks on a single-connection SQLite :memory: pool.
-				t.Skip("subscription refund requires multi-connection DB (verified on MySQL and PostgreSQL)")
-			}
 			initial := int(20 * common.QuotaPerUnit)
 			charge := common.QuotaRound(0.01 * common.QuotaPerUnit)
 			user := model.User{Username: fmt.Sprintf("retry_user_%d", i), AffCode: fmt.Sprintf("retry_%d", i), Quota: initial}
@@ -935,4 +982,230 @@ func TestExecuteTaskSubmissionRefundsWhenFinalReserveFails(t *testing.T) {
 	assert.Equal(t, []string{"reserve", "refund"}, events)
 	assert.Equal(t, 1, billing.refunds)
 	assert.False(t, c.Writer.Written())
+}
+
+func TestTaskBillingConfirmationDatabase(t *testing.T) {
+	db := setupTaskBillingDatabase(t)
+	settings := enableResponseBilling(t)
+	display := operation_setting.GetResponseBilling()
+	// A row written before tracking was enabled is never inferred settled,
+	// even when status and quota happen to look like a complete refund.
+	legacy := model.Task{UserId: 1, TaskID: "legacy", Status: model.TaskStatusFailure, PrivateData: model.TaskPrivateData{TokenId: 3, Execution: &model.TaskExecutionSnapshot{RequestID: "old"}}}
+	require.NoError(t, db.Create(&legacy).Error)
+	get := func(t *testing.T, user, token int, id string) string {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/tasks/"+id, nil)
+		c.Set("id", user)
+		c.Set("token_id", token)
+		c.Set(common.RequestIdKey, "get-request")
+		c.Header(common.RequestIdKey, "get-request")
+		c.Params = gin.Params{{Key: "key", Value: id}}
+		GetTask(c)
+		assert.Equal(t, "get-request", recorder.Header().Get(common.RequestIdKey))
+		if user == 1 {
+			require.Equal(t, 200, recorder.Code)
+			assert.Equal(t, id, ojson.Get(recorder.Body.String(), "task_id").Str)
+		} else {
+			assert.NotEqual(t, 200, recorder.Code)
+		}
+		if ojson.Get(recorder.Body.String(), "newapi_billing").Exists() {
+			assert.Equal(t, "private, no-store", recorder.Header().Get("Cache-Control"))
+		}
+		return recorder.Body.String()
+	}
+	assert.NotContains(t, get(t, 1, 3, "legacy"), "newapi_billing")
+	for _, tc := range []struct {
+		name, requestID string
+		version         int
+		finalStatus     model.TaskStatus
+		finalQuota      int
+		pending         bool
+	}{
+		{"missing request id", "", 1, model.TaskStatusSuccess, 0, false},
+		{"unknown version", "submit", 2, model.TaskStatusSuccess, 0, false},
+		{"different status", "submit", 1, model.TaskStatusFailure, 0, true},
+		{"different quota", "submit", 1, model.TaskStatusSuccess, 50, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saved := service.NewTaskBillingSettlement(display, nil)
+			saved.Version, saved.SubmissionConfirmed, saved.FinalStatus, saved.FinalQuota = tc.version, true, tc.finalStatus, &tc.finalQuota
+			task := model.Task{UserId: 1, TaskID: model.GenerateTaskID(), Status: model.TaskStatusSuccess, PrivateData: model.TaskPrivateData{TokenId: 3, Execution: &model.TaskExecutionSnapshot{RequestID: tc.requestID}, BillingSettlement: saved}}
+			require.NoError(t, db.Create(&task).Error)
+			billing := ojson.Get(get(t, 1, 3, task.TaskID), "newapi_billing")
+			if tc.pending {
+				assert.Equal(t, "pending", billing.Get("settlement").Str)
+				assert.Equal(t, "null", billing.Get("amount_cny").Raw)
+			} else {
+				assert.False(t, billing.Exists())
+			}
+		})
+	}
+	for _, order := range []string{"submit first", "finish first", "concurrent"} {
+		t.Run(order, func(t *testing.T) {
+			settings.Enabled = true
+			requestID := "opaque-submit"
+			task := model.Task{UserId: 1, TaskID: model.GenerateTaskID(), Quota: 100, Status: model.TaskStatusSubmitted,
+				PrivateData: model.TaskPrivateData{TokenId: 3, Execution: &model.TaskExecutionSnapshot{RequestID: requestID}, BillingSettlement: service.NewTaskBillingSettlement(display, nil), UpstreamTaskID: "hidden-upstream"}}
+			require.NoError(t, db.Create(&task).Error)
+			assert.JSONEq(t, `{"settlement":"pending","request_id":"opaque-submit","task_id":"`+task.TaskID+`","amount_cny":null}`, ojson.Get(get(t, 1, 3, task.TaskID), "newapi_billing").Raw)
+			var poller, loser model.Task
+			require.NoError(t, db.First(&poller, task.ID).Error)
+			require.NoError(t, db.First(&loser, task.ID).Error)
+			original := poller.Snapshot()
+			// A newer progress update and the submit confirmation can both
+			// land between the poller's read and its CAS.
+			var progress model.Task
+			require.NoError(t, db.First(&progress, task.ID).Error)
+			progress.Progress = "40%"
+			progress.PrivateData.PluginState = []byte(`{"saved":true}`)
+			// Status-only callers still own their polling fields, but cannot
+			// erase a newer confirmation written by the submitter.
+			submit := model.TaskBillingConfirmation{Submission: true}
+			if order == "submit first" {
+				require.NoError(t, task.ConfirmBilling(submit))
+			}
+			won, err := progress.UpdateWithStatus(original.Status)
+			require.NoError(t, err)
+			require.True(t, won)
+			assert.Equal(t, order == "submit first", progress.PrivateData.BillingSettlement.SubmissionConfirmed)
+			settings.Enabled = false
+			poller.Status = model.TaskStatusSuccess
+			poller.PrivateData.ResultURL = "https://example.test/result"
+			won, err = poller.UpdateFromSnapshot(original)
+			require.NoError(t, err)
+			require.True(t, won)
+			loser.Status = model.TaskStatusFailure
+			won, err = loser.UpdateFromSnapshot(original)
+			require.NoError(t, err)
+			assert.False(t, won)
+			assert.NotContains(t, get(t, 1, 3, task.TaskID), "newapi_billing")
+			settings.Enabled = true
+			assert.Equal(t, "pending", ojson.Get(get(t, 1, 3, task.TaskID), "newapi_billing.settlement").Str)
+			poller.Quota = 80
+			final := model.TaskBillingConfirmation{Final: true, PreviousQuota: 100, ImageCount: common.GetPointer(2)}
+			if order == "concurrent" {
+				start := make(chan struct{})
+				results := make(chan error, 2)
+				go func() { <-start; results <- task.ConfirmBilling(submit) }()
+				go func() { <-start; results <- poller.ConfirmBilling(final) }()
+				close(start)
+				first, second := <-results, <-results
+				require.NoError(t, first)
+				require.NoError(t, second)
+			} else {
+				require.NoError(t, poller.ConfirmBilling(final))
+				if order == "finish first" {
+					assert.Equal(t, "pending", ojson.Get(get(t, 1, 3, task.TaskID), "newapi_billing.settlement").Str)
+					require.NoError(t, task.ConfirmBilling(submit))
+				}
+			}
+			require.NoError(t, task.ConfirmBilling(submit))
+			require.NoError(t, poller.ConfirmBilling(final))
+			poller.Quota = 70
+			require.Error(t, poller.ConfirmBilling(final))
+			require.Error(t, poller.WriteAdjustedQuota(80), "failed confirmation must not overwrite previous evidence")
+			var stored model.Task
+			require.NoError(t, db.First(&stored, task.ID).Error)
+			assert.Equal(t, 80, stored.Quota)
+			assert.True(t, stored.PrivateData.BillingSettlement.SubmissionConfirmed)
+			assert.JSONEq(t, `{"saved":true}`, string(stored.PrivateData.PluginState))
+			assert.Equal(t, "https://example.test/result", stored.PrivateData.ResultURL)
+			savedRate := operation_setting.USDExchangeRate
+			operation_setting.USDExchangeRate = 42
+			t.Cleanup(func() { operation_setting.USDExchangeRate = savedRate; settings.IncludeUsage = true })
+			body := get(t, 1, 3, task.TaskID)
+			assert.JSONEq(t, `{"request_id":"opaque-submit","task_id":"`+task.TaskID+`","settlement":"settled","amount_cny":"0.001168","usage":{"image_count":2}}`, ojson.Get(body, "newapi_billing").Raw)
+			assert.NotContains(t, body, "hidden-upstream")
+			assert.NotContains(t, body, "private_data")
+			settings.IncludeUsage = false
+			assert.False(t, ojson.Get(get(t, 1, 3, task.TaskID), "newapi_billing.usage").Exists())
+			assert.NotContains(t, get(t, 1, 4, task.TaskID), "newapi_billing")
+			assert.NotContains(t, get(t, 1, 0, task.TaskID), "newapi_billing")
+			assert.NotContains(t, get(t, 2, 3, task.TaskID), "newapi_billing")
+		})
+	}
+}
+
+func TestTaskBillingHostReceipts(t *testing.T) {
+	db := setupTaskBillingDatabase(t)
+	settings := enableResponseBilling(t)
+	for _, tc := range []struct {
+		path                                             string
+		video, native, disabled, immediate, writeFailure bool
+	}{
+		{path: "/v1/tasks/render"},
+		{path: "/v1/video/generations", immediate: true},
+		{path: "/v1/videos", video: true},
+		{path: "/v1/videos/source/remix"},
+		{path: "/v1/tasks/custom", native: true},
+		{path: "/v1/images/generations"},
+		{path: "/v1/videos", disabled: true},
+		{path: "/v1/tasks/confirmation-failure", immediate: true, writeFailure: true},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			settings.Enabled = !tc.disabled
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader("{}"))
+			c.Set(common.RequestIdKey, "host-submit")
+			if tc.native {
+				c.Set(pluginruntime.ContextKeyPinnedRoute, pluginruntime.PinnedRoute{})
+			}
+			if tc.video {
+				c.Set(pluginruntime.ContextKeyPinnedEndpoint, pluginruntime.PinnedEndpoint{Protocol: "openai_video", Operation: pluginruntime.HostProtocolOperation{Name: "create"}})
+			}
+			var events []string
+			info := taskSubmissionRelayInfo(&taskSubmissionTestBilling{events: &events})
+			info.PublicTaskID = model.GenerateTaskID()
+			info.TokenId = 3
+			info.PriceData.Quota = 50
+			if tc.writeFailure {
+				const name = "test:fail_submission_confirmation"
+				require.NoError(t, db.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
+					if cols, ok := tx.Statement.Dest.(map[string]any); ok && cols["private_data"] != nil {
+						tx.AddError(assert.AnError)
+					}
+				}))
+				t.Cleanup(func() { require.NoError(t, db.Callback().Update().Remove(name)) })
+			}
+			outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				result := &relay.TaskSubmitResult{UpstreamTaskID: "upstream_private", Platform: "plugin", Quota: info.PriceData.Quota}
+				if tc.immediate {
+					result.Immediate = &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}
+				}
+				return result, nil
+			})
+			require.Nil(t, taskErr)
+			require.NotNil(t, outcome)
+			assert.Equal(t, []string{"reserve", "settle"}, events)
+			presentTaskSubmission(c, outcome)
+			assert.Equal(t, 200, recorder.Code)
+			body := recorder.Body.String()
+			assert.Equal(t, info.PublicTaskID, ojson.Get(body, "id").Str)
+			assert.Equal(t, "queued", ojson.Get(body, "status").Str)
+			assert.NotContains(t, body, "upstream_private")
+			var stored model.Task
+			require.NoError(t, db.First(&stored, outcome.Task.ID).Error)
+			if tc.native || tc.disabled || tc.path == "/v1/images/generations" {
+				assert.NotContains(t, body, "newapi_billing")
+				assert.Nil(t, stored.PrivateData.BillingSettlement)
+				return
+			}
+			require.NotNil(t, stored.PrivateData.BillingSettlement)
+			assert.Equal(t, !tc.writeFailure, stored.PrivateData.BillingSettlement.SubmissionConfirmed)
+			assert.Equal(t, info.PublicTaskID, ojson.Get(body, "newapi_billing.task_id").Str)
+			assert.Equal(t, "host-submit", ojson.Get(body, "newapi_billing.request_id").Str)
+			if tc.immediate && !tc.writeFailure {
+				assert.Equal(t, "0.000730", ojson.Get(body, "newapi_billing.amount_cny").Str)
+			} else {
+				assert.Equal(t, "pending", ojson.Get(body, "newapi_billing.settlement").Str)
+				assert.Equal(t, "null", ojson.Get(body, "newapi_billing.amount_cny").Raw)
+			}
+			if tc.video {
+				assert.Equal(t, "video", ojson.Get(body, "object").Str)
+			}
+		})
+	}
 }

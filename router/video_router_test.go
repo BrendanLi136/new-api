@@ -10,6 +10,8 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -154,9 +156,14 @@ func TestGetOpenAIVideoRouteRendersJimengTask(t *testing.T) {
 
 func TestGetOpenAIVideoRouteHandsNativeXAITaskToPluginQuery(t *testing.T) {
 	setupRelayRouterTestDB(t)
+	display := config.GlobalConfig.Get("response_billing").(*operation_setting.ResponseBillingSetting)
+	previous := *display
+	t.Cleanup(func() { *display = previous })
+	display.Enabled = true
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Task{}))
 	require.NoError(t, model.DB.Create(&model.User{Id: 92, Username: "xai-fetch-user", Status: common.UserStatusEnabled, Group: "default", Quota: 100}).Error)
-	require.NoError(t, model.DB.Create(&model.Token{UserId: 92, Key: "xaifetch", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+	token := model.Token{UserId: 92, Key: "xaifetch", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}
+	require.NoError(t, model.DB.Create(&token).Error)
 	for taskID, requestPath := range map[string]string{"task_xai_native": "/v1/videos/generations", "task_xai_pinned": "/xai/v1/videos/generations", "task_xai_openai": "/v1/videos"} {
 		task := &model.Task{
 			CreatedAt:  1710000000,
@@ -170,7 +177,13 @@ func TestGetOpenAIVideoRouteHandsNativeXAITaskToPluginQuery(t *testing.T) {
 			Properties: model.Properties{OriginModelName: "grok-imagine-video"},
 			PrivateData: model.TaskPrivateData{
 				UpstreamTaskID: "xai-private-1",
+				TokenId:        token.Id,
+				BillingSettlement: &model.TaskBillingSettlement{
+					Version: 1, QuotaPerUnit: "500000", USDExchangeRate: "7.3", SubmissionConfirmed: true,
+					FinalStatus: model.TaskStatusSuccess, FinalQuota: common.GetPointer(0),
+				},
 				Execution: &model.TaskExecutionSnapshot{
+					RequestID:   "submit-xai",
 					RequestPath: requestPath,
 					TaskPlugin:  &model.TaskPluginSnapshot{Key: "xai"},
 				},
@@ -222,6 +235,11 @@ func TestGetOpenAIVideoRouteHandsNativeXAITaskToPluginQuery(t *testing.T) {
 			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 			assert.Equal(t, testCase.wantStatus, response["status"])
 			assert.Equal(t, testCase.wantObject, response["object"])
+			if testCase.wantObject == "video" {
+				assert.Equal(t, map[string]any{"amount_cny": "0.000000", "settlement": "settled", "request_id": "submit-xai", "task_id": testCase.taskID}, response["newapi_billing"])
+			} else {
+				assert.NotContains(t, response, "newapi_billing")
+			}
 			assert.NotContains(t, recorder.Body.String(), "xai-private-1")
 		})
 	}
