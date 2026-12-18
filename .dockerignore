@@ -1,5 +1,12 @@
 .github
 .git
+.workbuddy
+.response-live-*
+.env
+*.env
+/build
+/data
+/logs
 *.md
 .vscode
 .gitignore
