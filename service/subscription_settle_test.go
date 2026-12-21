@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -224,7 +225,7 @@ func TestPostConsumeQuotaRejectsSubscriptionOverrun(t *testing.T) {
 		SubscriptionId: sub.Id,
 	}
 
-	// PostConsumeQuota backs Realtime PreWssConsumeQuota and must stay strict.
+	// A direct charge without a billing session must stay strict.
 	err := PostConsumeQuota(info, 25, 0, false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "subscription used exceeds total")
@@ -283,4 +284,67 @@ func TestRecalculateTaskQuota_SubscriptionOverrunCapsPlan(t *testing.T) {
 	require.NotNil(t, log)
 	assert.Equal(t, model.LogTypeConsume, log.Type)
 	assert.Equal(t, actualQuota-preConsumed, log.Quota)
+}
+
+func TestRealtimeSessionSettlement(t *testing.T) {
+	const id, balance = 917, 10_000
+	for _, tc := range []struct {
+		name                  string
+		initial, second, want int
+		group                 float64
+		subscription          bool
+	}{
+		{name: "one turn", group: 1, want: 125},
+		{name: "initial reserve covers session", initial: 300, group: 1, want: 125},
+		{name: "two turns in discounted group", initial: 30, second: 60, group: 0.5, want: 100},
+		{name: "two turns on subscription", initial: 10, second: 60, group: 1, subscription: true, want: 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupSubscriptionSettleTables(t)
+			seedUser(t, id, balance)
+			seedToken(t, id, id, "realtime-test", balance)
+			seedChannel(t, id)
+			c := newBillingTestContext(t)
+			info := &relaycommon.RelayInfo{
+				UserId: id, TokenId: id, TokenKey: "realtime-test", RequestId: "realtime-reservation",
+				OriginModelName: "gpt-4o", UsingGroup: "default", StartTime: time.Now(), ForcePreConsume: true,
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelId: id, UpstreamModelName: "gpt-4o"},
+				PriceData:   hosttypes.PriceData{ModelRatio: 1.25, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: tc.group}},
+				UserSetting: dto.UserSetting{BillingPreference: "wallet_only", QuotaWarningEnabled: common.GetPointer(false)},
+			}
+			var sub *model.UserSubscription
+			if tc.subscription {
+				sub = seedSubscriptionPlanAndInstance(t, id, balance, 0, false, time.Hour)
+				info.UserSetting.BillingPreference = "subscription_only"
+			}
+			require.Nil(t, PreConsumeBilling(c, tc.initial, info))
+			usage := &dto.RealtimeUsage{TotalTokens: 100, InputTokens: 100, InputTokenDetails: dto.InputTokenDetails{TextTokens: 100}}
+			for _, increment := range []int{0, tc.second} {
+				usage.TotalTokens += increment
+				usage.InputTokens += increment
+				usage.InputTokenDetails.TextTokens += increment
+				_, err := PreWssConsumeQuota(c, info, usage)
+				require.NoError(t, err)
+			}
+			assert.Equal(t, balance-max(tc.initial, tc.want), getTokenRemainQuota(t, id))
+			assert.Zero(t, countLogs(t))
+			PostWssConsumeQuota(c, info, info.UpstreamModelName, usage, nil)
+			assert.Equal(t, balance-tc.want, getTokenRemainQuota(t, id))
+			assert.Equal(t, tc.want, getTokenUsedQuota(t, id))
+			if sub != nil {
+				assert.Equal(t, balance, getUserQuota(t, id))
+				assert.Equal(t, int64(tc.want), getSubscriptionUsed(t, sub.Id))
+			} else {
+				assert.Equal(t, balance-tc.want, getUserQuota(t, id))
+			}
+			used, requests := getUserUsageAccounting(t, id)
+			assert.Equal(t, tc.want, used)
+			assert.Equal(t, 1, requests)
+			assert.Equal(t, int64(tc.want), getChannelUsedQuota(t, id))
+			require.Equal(t, int64(1), countLogs(t))
+			log := getLastLog(t)
+			assert.Equal(t, tc.want, log.Quota)
+			assert.Equal(t, 100+tc.second, log.PromptTokens)
+		})
+	}
 }

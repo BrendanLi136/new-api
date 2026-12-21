@@ -169,8 +169,8 @@ func StartRealtime(c *gin.Context) {
 
 // Realtime runs the request plugins of one Realtime session: the ingress
 // stage on the text the client sends, the reply check on the text of each
-// response, and a report per response. The client reader calls ClientEvent
-// and the upstream reader ServerEvent, at the same time.
+// response, and a report per response. The session loop calls ClientEvent
+// and ServerEvent in delivery order.
 type Realtime struct {
 	c        *gin.Context
 	ctx      context.Context
@@ -184,10 +184,10 @@ type Realtime struct {
 	toClient func([]byte)
 	toTarget func([]byte)
 
-	// audioSeen belongs to the client reader.
+	// Only client events update audioSeen.
 	audioSeen bool
 
-	// These belong to the upstream reader.
+	// Only upstream events update the response state.
 	responses map[string]*realtimeResponse
 	cancels   []string
 	stopping  int
@@ -456,7 +456,7 @@ func (r *Realtime) isClosed() bool {
 // ServerEvent passes one upstream event to the client: the text of each
 // response through its reply check, and the events of each response to its
 // report, which runs at response.done. eventType is the type the session
-// already read; usage and quota are what a response.done was billed, nil
+// already read; usage and quota are the turn usage and cumulative price increase, nil
 // and 0 for any other event. Audio deltas are never read.
 func (r *Realtime) ServerEvent(eventType string, message []byte, usage *dto.RealtimeUsage, quota int) {
 	if len(r.reply) == 0 && len(r.reports) == 0 || r.isClosed() {
