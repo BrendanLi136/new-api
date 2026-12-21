@@ -431,5 +431,10 @@ func GetAndValidateGeminiBatchEmbeddingRequest(c *gin.Context) (*dto.GeminiBatch
 	if err != nil {
 		return nil, err
 	}
+	for _, item := range request.Requests {
+		if item == nil {
+			return nil, errors.New("embedding request cannot be null")
+		}
+	}
 	return request, nil
 }

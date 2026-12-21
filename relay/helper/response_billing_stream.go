@@ -8,24 +8,26 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 )
 
-// Only the current event, one optional native usage event and the gateway's
-// end marker can be pending. Ordinary deltas and pings never wait for quota.
+// Only the current event, one possible final event and the end marker can
+// be pending. Ordinary deltas and heartbeats never wait for quota.
 type billingStream struct {
 	event, usage, done    []byte
 	lineStart, maxEvent   int
 	allowUsage, allowDone bool
+	nativeTerminal        bool
 	invalid               bool
 	id, model             string
 	created               int64
 	responses             *relaycommon.StreamStatus
 }
 
-func (w *ChatBillingWriter) beginStream(writer *streamResponseWriter) {
-	if w.status/100 != 2 || !identityEncoding(w.Header()) || w.json {
+func (w *BillingWriter) beginStream(writer *streamResponseWriter) {
+	if w.status/100 != 2 || !identityEncoding(w.Header()) || w.whole {
 		return
 	}
 	if w.ResponseWriter.Written() && w.initial.Get("Cache-Control") != "private, no-store" {
@@ -38,26 +40,37 @@ func (w *ChatBillingWriter) beginStream(writer *streamResponseWriter) {
 	w.maxEvent = getScannerBufferSize()
 }
 
-func (w *ChatBillingWriter) AllowUsageTail() { w.allowUsage = true }
+func (w *BillingWriter) AllowUsageTail() { w.allowUsage = true }
 
-func (w *ChatBillingWriter) ResponsesStatus() *relaycommon.StreamStatus {
+func (w *BillingWriter) ResponsesStatus() *relaycommon.StreamStatus {
 	w.responses = relaycommon.NewStreamStatus()
 	return w.responses
 }
 
-func (w *ChatBillingWriter) normalStream() bool {
+func (w *BillingWriter) normalStream() bool {
 	status := w.info.StreamStatus
-	if w.invalid || len(w.done) == 0 || len(w.event) != 0 || status == nil || status.EndedWithoutEvent() {
+	if w.invalid || len(w.event) != 0 || status == nil || status.EndedWithoutEvent() {
 		return false
 	}
 	outcome := status.OutcomeSnapshot()
-	if outcome.HasErrors || (outcome.Response != relaycommon.ResponseOutcomeCompleted &&
-		(outcome.ExpectsTerminal || outcome.Response != relaycommon.ResponseOutcomeUnknown)) {
+	if outcome.EndReason != relaycommon.StreamEndReasonDone && outcome.EndReason != relaycommon.StreamEndReasonEOF {
 		return false
 	}
 	if w.responses != nil {
-		return w.responses.OutcomeSnapshot().Response == relaycommon.ResponseOutcomeCompleted &&
-			(outcome.EndReason == relaycommon.StreamEndReasonDone || outcome.EndReason == relaycommon.StreamEndReasonEOF)
+		if w.responses.OutcomeSnapshot().Response != relaycommon.ResponseOutcomeCompleted {
+			return false
+		}
+	}
+	if !w.chatStream() {
+		// Responses, Claude, Gemini and media streams normally have no
+		// [DONE]. Their actual terminal payload carries the receipt.
+		return w.nativeTerminal && len(w.usage) > 0
+	}
+	if len(w.done) == 0 {
+		return false
+	}
+	if w.responses != nil {
+		return true
 	}
 	if outcome.EndReason == relaycommon.StreamEndReasonDone {
 		return true
@@ -71,7 +84,49 @@ func (w *ChatBillingWriter) normalStream() bool {
 	return false
 }
 
-func (w *ChatBillingWriter) writeEvents(p []byte) (int, error) {
+func (w *BillingWriter) chatStream() bool {
+	return (w.info.RelayFormat == types.RelayFormatOpenAI || w.info.RelayFormat == "") &&
+		w.info.RelayMode != relayconstant.RelayModeCompletions
+}
+
+// Match the downstream wire format. Conversions can have a different
+// upstream protocol, whose completion is checked separately in Finish.
+func (w *BillingWriter) terminalEvent(root ojson.Result) bool {
+	kind := root.Get("type").Str
+	switch w.info.RelayFormat {
+	case types.RelayFormatOpenAIResponses, types.RelayFormatOpenAIResponsesCompaction:
+		resp := root.Get("response")
+		status := resp.Get("status").Str
+		return (kind == "response.completed" || kind == "response.done") && resp.IsObject() &&
+			(status == "" || status == "completed") && resp.Get("error").Type == ojson.Null
+	case types.RelayFormatClaude:
+		return kind == "message_stop"
+	case types.RelayFormatGemini:
+		for _, candidate := range root.Get("candidates").Array() {
+			reason := candidate.Get("finishReason").Str
+			if reason != "" && reason != "FINISH_REASON_UNSPECIFIED" {
+				return true
+			}
+		}
+		return w.nativeTerminal && root.Get("usageMetadata").IsObject()
+	case types.RelayFormatOpenAIImage:
+		return kind == "image_generation.completed" || kind == "image_edit.completed"
+	case types.RelayFormatOpenAIAudio:
+		return kind == "speech.audio.done" || kind == "transcript.text.done" || kind == "audio.done"
+	case types.RelayFormatOpenAI:
+		if w.info.RelayMode == relayconstant.RelayModeCompletions {
+			for _, choice := range root.Get("choices").Array() {
+				if choice.Get("finish_reason").Str != "" {
+					return true
+				}
+			}
+			return w.nativeTerminal && root.Get("usage").IsObject()
+		}
+	}
+	return false
+}
+
+func (w *BillingWriter) writeEvents(p []byte) (int, error) {
 	total := len(p)
 	media, _, _ := strings.Cut(w.Header().Get("Content-Type"), ";")
 	eligible := w.status/100 == 2 && identityEncoding(w.Header()) && strings.EqualFold(strings.TrimSpace(media), "text/event-stream")
@@ -161,12 +216,32 @@ func replaceEventData(event, data []byte) []byte {
 	return out.Bytes()
 }
 
-func (w *ChatBillingWriter) writeEvent(event []byte) error {
+// CleanNativeBillingEvent keeps native task SSE framing intact. A vendor
+// cannot supply a local bill before the host has persisted the task.
+func CleanNativeBillingEvent(frame string) string {
+	if !strings.Contains(frame, "newapi_billing") && !strings.Contains(frame, `\u`) {
+		return frame
+	}
+	event := []byte(frame)
+	data, ok, _ := eventData(event)
+	if ok {
+		if obj := service.ParseBillingObject(data); obj.Changed {
+			return string(replaceEventData(event, obj.Body))
+		}
+	}
+	return frame
+}
+
+func (w *BillingWriter) writeEvent(event []byte) error {
 	data, hasData, failed := eventData(event)
 	w.invalid = w.invalid || failed
+	if !hasData && !failed && bytes.HasPrefix(event, []byte(":")) {
+		return w.send(event)
+	}
 	isDone := hasData && string(bytes.TrimSpace(data)) == "[DONE]"
 	canHold := !w.invalid && !w.stopped && !w.info.StreamStatus.EndedWithoutEvent() && w.writeErr == nil
-	if len(w.done) > 0 || (len(w.usage) > 0 && (!isDone || !canHold || !w.allowDone)) {
+	allowDone := w.allowDone || !w.chatStream()
+	if len(w.done) > 0 || (len(w.usage) > 0 && (!isDone || !canHold || !allowDone)) {
 		// A candidate followed by more output was not the final usage.
 		w.invalid = w.invalid || len(w.done) > 0
 		w.sentDone = w.sentDone || len(w.done) > 0
@@ -181,7 +256,7 @@ func (w *ChatBillingWriter) writeEvent(event []byte) error {
 		return w.send(event)
 	}
 	if isDone {
-		if canHold && w.allowDone && !w.invalid {
+		if canHold && allowDone && !w.invalid {
 			w.done = event
 			return nil
 		}
@@ -189,14 +264,23 @@ func (w *ChatBillingWriter) writeEvent(event []byte) error {
 	} else {
 		obj := service.ParseBillingObject(data)
 		root := obj.Object
-		w.invalid = w.invalid || !root.IsObject() || obj.HasError || root.Get("type").Str == "error"
+		w.invalid = w.invalid || !root.IsObject() || obj.HasError
+		switch root.Get("type").Str {
+		case "error", "upstream_error", "response.failed", "response.cancelled", "response.incomplete":
+			w.invalid = true
+		}
 		if obj.Changed {
 			event = replaceEventData(event, obj.Body)
 		}
-		if !w.invalid && (w.id == "" || w.model == "" || w.created == 0) {
+		if !w.invalid && canHold && !w.chatStream() && w.terminalEvent(root) {
+			w.usage = event
+			w.nativeTerminal = true
+			return nil
+		}
+		if !w.invalid && w.chatStream() && (w.id == "" || w.model == "" || w.created == 0) {
 			w.observeChunkIdentity(root)
 		}
-		if !w.invalid && canHold && w.allowUsage && root.Get("choices").IsArray() && root.Get("choices.#").Int() == 0 && root.Get("usage").IsObject() {
+		if !w.invalid && canHold && w.chatStream() && w.allowUsage && root.Get("choices").IsArray() && root.Get("choices.#").Int() == 0 && root.Get("usage").IsObject() {
 			w.usage = event
 			return nil
 		}
@@ -224,13 +308,13 @@ func (s *billingStream) observeChunkIdentity(root ojson.Result) {
 	}
 }
 
-func (w *ChatBillingWriter) streamTail(view *service.ResponseBilling) []byte {
+func (w *BillingWriter) streamTail(view *service.ResponseBilling) []byte {
 	tail := w.usage
 	if view != nil {
 		if len(w.usage) > 0 {
 			data, _, _ := eventData(w.usage)
 			tail = replaceEventData(w.usage, service.ParseBillingObject(data).WithBilling(view))
-		} else if w.id != "" && w.model != "" && w.created > 0 {
+		} else if w.chatStream() && w.id != "" && w.model != "" && w.created > 0 {
 			chunk, err := common.Marshal(map[string]any{
 				"id": w.id, "object": "chat.completion.chunk", "created": w.created,
 				"model": w.model, "choices": []any{}, "newapi_billing": view,

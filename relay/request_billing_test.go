@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
@@ -17,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -116,7 +118,7 @@ func TestWaiveEmptyStreamFailure(t *testing.T) {
 	}
 }
 
-func chatBillingContext(t *testing.T) (*gin.Context, *httptest.ResponseRecorder, *relaycommon.RelayInfo, *helper.ChatBillingWriter) {
+func chatBillingContext(t *testing.T) (*gin.Context, *httptest.ResponseRecorder, *relaycommon.RelayInfo, *helper.BillingWriter) {
 	t.Helper()
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -124,8 +126,8 @@ func chatBillingContext(t *testing.T) (*gin.Context, *httptest.ResponseRecorder,
 	c.Set(common.RequestIdKey, "request-local")
 	c.Header(common.RequestIdKey, "request-local")
 	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAI, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "test-model"}, DisablePing: true}
-	writer := helper.BeginChatBilling(c, info)
-	writer.Settlement = &service.ChatSettlement{Quota: 50, InputTokens: 35, OutputTokens: 15, CacheReadTokens: 7}
+	writer := helper.BeginResponseBilling(c, info)
+	writer.Settlement = &service.RelaySettlement{Quota: 50, InputTokens: 35, OutputTokens: 15, CacheReadTokens: 7}
 	return c, recorder, info, writer
 }
 
@@ -177,7 +179,7 @@ func TestChatBillingJSON(t *testing.T) {
 	t.Run("split writes, flush and logical header", func(t *testing.T) {
 		c, recorder, _, writer := chatBillingContext(t)
 		c.Header("Content-Type", "application/problem+json")
-		writer.AllowBillingJSON()
+		writer.AllowBillingBody()
 		c.Writer.WriteHeader(http.StatusAccepted)
 		c.Writer.WriteHeaderNow()
 		assert.True(t, c.Writer.Written())
@@ -252,7 +254,7 @@ func TestChatBillingRetryRestoresHeadersAndDropsPendingBody(t *testing.T) {
 	assert.False(t, c.Writer.Written())
 	assert.Empty(t, c.Writer.Header().Get("X-Attempt"))
 	assert.Empty(t, c.Writer.Header().Get("Content-Length"))
-	next := helper.BeginChatBilling(c, info)
+	next := helper.BeginResponseBilling(c, info)
 	c.Header("Content-Type", "application/json")
 	service.IOCopyBytesGracefully(c, nil, []byte(`{"id":"next"}`))
 	next.Finish(c, chatDisplay(true), true)
@@ -266,7 +268,7 @@ func TestChatBillingRetryAfterHeartbeats(t *testing.T) {
 		require.NoError(t, helper.PingData(c))
 		writer.Finish(c, chatDisplay(true), false)
 		assert.False(t, writer.SentAnswer())
-		writer = helper.BeginChatBilling(c, info)
+		writer = helper.BeginResponseBilling(c, info)
 	}
 	info.StreamStatus = relaycommon.NewStreamStatus()
 	info.StreamStatus.MarkCompleted()
@@ -274,7 +276,7 @@ func TestChatBillingRetryAfterHeartbeats(t *testing.T) {
 	helper.SetEventStreamHeaders(c)
 	require.NoError(t, helper.StringData(c, `{"id":"final","created":1,"model":"test","choices":[{"delta":{},"finish_reason":"stop"}]}`))
 	helper.Done(c)
-	writer.Settlement = &service.ChatSettlement{Quota: 80}
+	writer.Settlement = &service.RelaySettlement{Quota: 80}
 	writer.Finish(c, chatDisplay(true), true)
 	body := recorder.Body.String()
 	assert.True(t, strings.HasPrefix(body, ": PING\n\n: PING\n\n"))
@@ -435,7 +437,7 @@ func TestChatBillingBufferLimit(t *testing.T) {
 			body = "data: " + `{"choices":[],"usage":{}}` + "\n\ndata: " + body + "\n\n"
 		} else {
 			c.Header("Content-Type", "application/json")
-			writer.AllowBillingJSON()
+			writer.AllowBillingBody()
 		}
 		_, err := c.Writer.WriteString(body[:256])
 		require.NoError(t, err)
@@ -482,9 +484,9 @@ data: [DONE]
 		c.Set(common.RequestIdKey, "converted")
 		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "test-model"}, IsStream: true, RelayFormat: types.RelayFormatOpenAI, ShouldIncludeUsage: true, DisablePing: true}
 		c.Writer = usageFlushFailure{c.Writer, recorder}
-		var writer *helper.ChatBillingWriter
+		var writer *helper.BillingWriter
 		if enabled {
-			writer = helper.BeginChatBilling(c, info)
+			writer = helper.BeginResponseBilling(c, info)
 		}
 		_, apiErr := openai.OaiResponsesToChatStreamHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(body))})
 		require.NotNil(t, apiErr)
@@ -495,5 +497,200 @@ data: [DONE]
 		}
 		assert.NotContains(t, recorder.Body.String(), "[DONE]")
 		assert.NotContains(t, recorder.Body.String(), "newapi_billing")
+	}
+}
+
+func TestResponseBillingNativeStream(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		format types.RelayFormat
+		tail   string
+		want   bool
+	}{
+		{"responses done", types.RelayFormatOpenAIResponses, `{"type":"response.done","response":{"id":"a","status":"completed","error":null}}`, true},
+		{"failed response", types.RelayFormatOpenAIResponses, `{"type":"response.done","response":{"status":"failed","error":{"message":"bad"}}}`, false},
+		{"partial response", types.RelayFormatOpenAIResponses, `{"type":"response.incomplete","response":{"id":"b"}}`, false},
+		{"missing Claude terminal", types.RelayFormatClaude, `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`, false},
+		{"missing Gemini terminal", types.RelayFormatGemini, `{"usageMetadata":{"totalTokenCount":1}}`, false},
+		{"partial image", types.RelayFormatOpenAIImage, `{"type":"image_generation.partial_image","b64_json":"eA=="}`, false},
+		{"transcript", types.RelayFormatOpenAIAudio, `{"type":"transcript.text.done","text":"done"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, rec, info, w := chatBillingContext(t)
+			info.RelayFormat = tc.format
+			info.StreamStatus = relaycommon.NewStreamStatus()
+			info.StreamStatus.MarkCompleted()
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+			helper.SetEventStreamHeaders(c)
+			_, err := c.Writer.WriteString("data: " + `{"value":9007199254740993123,"newapi_\u0062illing":"fake"}` + "\r\n\r\nid: 5\r\ndata: " + tc.tail + "\r\n\r")
+			require.NoError(t, err)
+			_, err = c.Writer.WriteString("\n")
+			require.NoError(t, err)
+			assert.Contains(t, rec.Body.String(), "9007199254740993123")
+			w.Finish(c, chatDisplay(false), true)
+			body := rec.Body.String()
+			assert.NotContains(t, body, "fake")
+			assert.NotContains(t, body, "[DONE]")
+			assert.Contains(t, body, "id: 5\r\ndata: ")
+			assert.Equal(t, tc.want, strings.Contains(body, `"amount_cny":"0.000730"`))
+		})
+	}
+
+	t.Run("native plugin retains framing and nested content", func(t *testing.T) {
+		frame := "event: output\nid: v\ndata: " + `{"newapi_billing":3,"newapi_\u0062illing":false,` + "\ndata: " + `"body":{"newapi_billing":"nested"},"id":9007199254740993}` + "\n\n"
+		assert.Equal(t, "event: output\nid: v\ndata: "+`{"body":{"newapi_billing":"nested"},"id":9007199254740993}`+"\n\n", helper.CleanNativeBillingEvent(frame))
+	})
+}
+
+func TestResponseBillingAudioTrailer(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		c, rec, info, w := chatBillingContext(t)
+		info.RelayFormat = types.RelayFormatOpenAIAudio
+		c.Header("Content-Type", "audio/pcm")
+		c.Header("Content-Length", "4")
+		_, err := c.Writer.Write([]byte{0x00, 0xab})
+		require.NoError(t, err)
+		c.Writer.Flush()
+		assert.True(t, rec.Flushed)
+		assert.Equal(t, []byte{0, 0xab}, rec.Body.Bytes())
+		_, err = c.Writer.Write([]byte{0xff, 0x80})
+		require.NoError(t, err)
+		if failed {
+			w.Settlement.Err = assert.AnError
+		}
+		w.Finish(c, chatDisplay(false), true)
+		resp := rec.Result()
+		assert.Equal(t, []byte{0, 0xab, 0xff, 0x80}, rec.Body.Bytes())
+		assert.Empty(t, resp.Header.Get("Content-Length"))
+		assert.Empty(t, resp.Header.Get(service.ResponseBillingHeader))
+		assert.Equal(t, service.ResponseBillingHeader, resp.Header.Get("Trailer"))
+		if failed {
+			assert.Empty(t, resp.Trailer.Get(service.ResponseBillingHeader))
+		} else {
+			assert.JSONEq(t, `{"request_id":"request-local","settlement":"settled","amount_cny":"0.000730"}`, resp.Trailer.Get(service.ResponseBillingHeader))
+		}
+	}
+}
+
+type disconnectedBillingClient struct{ gin.ResponseWriter }
+
+func (disconnectedBillingClient) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestResponseBillingCheckedImageWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		api  int
+		body string
+	}{
+		{"Jimeng", constant.APITypeJimeng, `{"code":10000,"data":{"image_urls":["https://example.org/image.png"]}}`},
+		{"MiniMax", constant.APITypeMiniMax, `{"data":{"image_urls":["https://example.org/image.png"]},"base_resp":{"status_code":0}}`},
+	} {
+		for _, enabled := range []bool{false, true} {
+			for _, disconnected := range []bool{false, true} {
+				t.Run(tc.name+"/enabled="+strconv.FormatBool(enabled)+"/disconnected="+strconv.FormatBool(disconnected), func(t *testing.T) {
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+					c.Set(common.RequestIdKey, "image-request")
+					info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAIImage, RelayMode: relayconstant.RelayModeImagesGenerations}
+					if disconnected {
+						c.Writer = disconnectedBillingClient{c.Writer}
+					}
+					var writer *helper.BillingWriter
+					if enabled {
+						writer = helper.BeginResponseBilling(c, info)
+					}
+					resp := &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(tc.body))}
+					_, apiErr := GetAdaptor(tc.api).DoResponse(c, resp, info)
+					if disconnected {
+						require.NotNil(t, apiErr)
+						assert.ErrorContains(t, apiErr, io.ErrClosedPipe.Error())
+					} else {
+						require.Nil(t, apiErr)
+						assert.Equal(t, "https://example.org/image.png", ojson.Get(rec.Body.String(), "data.0.url").Str)
+					}
+					if writer != nil {
+						writer.SetSettlement(service.RelaySettlement{Quota: 100})
+						writer.Finish(c, chatDisplay(false), apiErr == nil)
+					}
+					trailer := rec.Result().Trailer.Get(service.ResponseBillingHeader)
+					if enabled && !disconnected {
+						assert.JSONEq(t, `{"request_id":"image-request","settlement":"settled","amount_cny":"0.001460"}`, trailer)
+					} else {
+						assert.Empty(t, trailer)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestResponseBillingMiniMaxAudio(t *testing.T) {
+	for _, tc := range []struct {
+		name, audio string
+		status      int
+	}{
+		{"encoded", "00ff", http.StatusOK},
+		{"redirect", "https://example.org/audio.mp3", http.StatusFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, rec, info, writer := chatBillingContext(t)
+			info.RelayFormat, info.RelayMode = types.RelayFormatOpenAIAudio, relayconstant.RelayModeAudioSpeech
+			body := `{"data":{"audio":"` + tc.audio + `"},"extra_info":{"usage_characters":10}}`
+			_, apiErr := GetAdaptor(constant.APITypeMiniMax).DoResponse(c, &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, info)
+			require.Nil(t, apiErr)
+			writer.Finish(c, chatDisplay(false), true)
+			header := rec.Result().Header
+			assert.Equal(t, tc.status, rec.Code)
+			if tc.status == http.StatusFound {
+				assert.Equal(t, tc.audio, header.Get("Location"))
+				assert.Empty(t, rec.Body.Bytes())
+			} else {
+				assert.Equal(t, "audio/mpeg", header.Get("Content-Type"))
+				assert.Equal(t, []byte{0, 255}, rec.Body.Bytes())
+			}
+			assert.JSONEq(t, `{"request_id":"request-local","settlement":"settled","amount_cny":"0.000730"}`, header.Get(service.ResponseBillingHeader))
+		})
+	}
+}
+
+func TestResponseBillingAlphaSearch(t *testing.T) {
+	const reply = `{"results":[],"newapi_billing":"forged","id":9007199254740993}`
+	for _, scenario := range []string{"success", "read error", "write error", "business error"} {
+		t.Run(scenario, func(t *testing.T) {
+			c, rec, info, writer := chatBillingContext(t)
+			info.RelayFormat = types.RelayFormatOpenAIAlphaSearch
+			c.Header("Content-Type", "application/json")
+			var src io.Reader = strings.NewReader(reply)
+			switch scenario {
+			case "read error":
+				src = io.MultiReader(strings.NewReader(`{"results":`), iotest.ErrReader(io.ErrUnexpectedEOF))
+			case "write error":
+				writer.ResponseWriter = disconnectedBillingClient{writer.ResponseWriter}
+			case "business error":
+				src = strings.NewReader(`{"error":{"message":"rejected"},"newapi_billing":"forged"}`)
+			}
+			err := helper.CopyCheckedResponse(c, src)
+			switch scenario {
+			case "write error":
+				require.ErrorIs(t, err, io.ErrClosedPipe)
+			case "read error":
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				assert.Equal(t, `{"results":`, rec.Body.String())
+			case "success":
+				require.NoError(t, err)
+				assert.Equal(t, `{"results":[],"id":9007199254740993}`, rec.Body.String())
+			default:
+				require.NoError(t, err)
+				assert.Equal(t, `{"error":{"message":"rejected"}}`, rec.Body.String())
+			}
+			writer.Finish(c, chatDisplay(false), err == nil)
+			bill := rec.Result().Trailer.Get(service.ResponseBillingHeader)
+			if scenario == "success" {
+				assert.JSONEq(t, `{"request_id":"request-local","settlement":"settled","amount_cny":"0.000730"}`, bill)
+			} else {
+				assert.Empty(t, bill)
+			}
+		})
 	}
 }

@@ -329,6 +329,11 @@ func waitPerfCounters(t *testing.T, wantRequests int64) (requests, successes int
 
 func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*websocket.Conn, *http.Request), httpEvents ...string) *responsesWSBillingTest {
 	t.Helper()
+	return newBillingWebSocketTest(t, "/v1/responses", expression, handle, httpEvents...)
+}
+
+func newBillingWebSocketTest(t *testing.T, path, expression string, handle func(*websocket.Conn, *http.Request), httpEvents ...string) *responsesWSBillingTest {
+	t.Helper()
 	user, token := setupResponsesWSRequestTest(t)
 	previousTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
@@ -404,6 +409,11 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 		require.NoError(t, model.DB.Delete(channel).Error)
 	})
 	engine := gin.New()
+	engine.GET("/v1/realtime", middleware.TokenAuth(), middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
+		defer close(fixture.done)
+		c.Set(common.RequestIdKey, "realtime-ws-billing")
+		Relay(c, types.RelayFormatOpenAIRealtime)
+	})
 	engine.GET("/v1/responses", middleware.TokenAuth(), func(c *gin.Context) {
 		defer close(fixture.done)
 		c.Set(common.RequestIdKey, "responses-ws-billing")
@@ -417,7 +427,7 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 	gateway := httptest.NewServer(engine)
 	fixture.gatewayURL = gateway.URL
 	t.Cleanup(gateway.Close)
-	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gateway.URL, "http")+"/v1/responses", http.Header{"Authorization": []string{"Bearer sk-" + token.Key}})
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gateway.URL, "http")+path, http.Header{"Authorization": []string{"Bearer sk-" + token.Key}})
 	require.NoError(t, err)
 	fixture.client = client
 	t.Cleanup(func() { fixture.closeAndWait(t) })
@@ -528,6 +538,7 @@ func assertResponsesWSAccounting(t *testing.T, fixture *responsesWSBillingTest, 
 }
 
 func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
+	enableResponseBilling(t)
 	type upstreamRequest struct {
 		Authorization      string
 		Type               string `json:"type"`
@@ -554,7 +565,7 @@ func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 					return
 				}
 			}
-			terminal := fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_%d","status":"completed","model":"ws-billing","output":[],"usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`, index)
+			terminal := fmt.Sprintf(`{"type":"response.completed","newapi_billing":"forged","response":{"id":"resp_%d","status":"completed","model":"ws-billing","output":[],"usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`, index)
 			if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(terminal))) {
 				return
 			}
@@ -571,7 +582,8 @@ func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 		_, data, err := client.ReadMessage()
 		require.NoError(t, err)
 		var terminal struct {
-			Type     string `json:"type"`
+			Billing  *service.ResponseBilling `json:"newapi_billing"`
+			Type     string                   `json:"type"`
 			Response struct {
 				ID string `json:"id"`
 			} `json:"response"`
@@ -579,6 +591,14 @@ func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 		require.NoError(t, common.Unmarshal(data, &terminal))
 		require.Equal(t, "response.completed", terminal.Type, "unexpected response: %s", data)
 		assert.Equal(t, fmt.Sprintf("resp_%d", index+1), terminal.Response.ID)
+		require.NotNil(t, terminal.Billing)
+		assert.Equal(t, fmt.Sprintf("responses-ws-billing-ws-%d", index), terminal.Billing.RequestID)
+		assert.Equal(t, "settled", terminal.Billing.Settlement)
+		require.NotNil(t, terminal.Billing.AmountCNY)
+		assert.Equal(t, []string{"0.014600", "0.029200"}[index], *terminal.Billing.AmountCNY)
+		require.NotNil(t, terminal.Billing.Usage)
+		assert.Equal(t, common.GetPointer(1000), terminal.Billing.Usage.InputTokens)
+		assert.Equal(t, common.GetPointer(10), terminal.Billing.Usage.OutputTokens)
 		observed := <-received
 		assert.Equal(t, "Bearer upstream-first", observed.Authorization)
 		assert.Equal(t, "gpt-4o", observed.Model)
@@ -1485,6 +1505,78 @@ func TestResponsesWebSocketPreRoutingRejectionsFollowHealthClassification(t *tes
 			requests, successes := waitPerfCounters(t, 1)
 			assert.Equal(t, int64(1), requests)
 			assert.Zero(t, successes)
+		})
+	}
+}
+
+func TestRealtimeWebSocketBilling(t *testing.T) {
+	for _, tc := range []struct {
+		name                             string
+		enabled, clientCloses, hideUsage bool
+	}{
+		{name: "disabled"},
+		{name: "per-turn pending and one final bill", enabled: true},
+		{name: "no usage", enabled: true, hideUsage: true},
+		{name: "client closes after final turn", enabled: true, clientCloses: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := enableResponseBilling(t)
+			settings.Enabled, settings.IncludeUsage = tc.enabled, !tc.hideUsage
+			fixture := newBillingWebSocketTest(t, "/v1/realtime?model=ws-billing", `tier("text", p * 2.5)`, func(ws *websocket.Conn, _ *http.Request) {
+				if _, _, err := ws.ReadMessage(); !assert.NoError(t, err) {
+					return
+				}
+				const first = `{"type":"response.done","response":{"id":"r1","usage":{"total_tokens":100,"input_tokens":100,"input_token_details":{"text_tokens":100,"cached_tokens":20}}}}`
+				const second = `{"type":"response.done","response":{"id":"r2","usage":{"total_tokens":60,"input_tokens":60,"input_token_details":{"text_tokens":60}}}}`
+				if tc.enabled {
+					_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"session.billing","newapi_billing":{"amount_cny":"999"}}`))
+				}
+				for _, event := range []string{`{"type":"session.created","session":{"input_audio_format":"pcm16"}}`, first, first, second} {
+					if tc.enabled {
+						event = event[:len(event)-1] + `,"newapi_billing":"forged","newapi_\u0062illing":false}`
+					}
+					if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(event))) {
+						return
+					}
+				}
+				if tc.clientCloses {
+					_, _, _ = ws.ReadMessage()
+					return
+				}
+				_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+			})
+			require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"session.update","session":{"instructions":"hello"}}`)))
+			created := readResponsesWSTestEvent(t, fixture.client)
+			require.Equal(t, "session.created", created["type"])
+			assert.NotContains(t, created, "newapi_billing")
+			for _, id := range []string{"r1", "r1", "r2"} {
+				event := readResponsesWSTestEvent(t, fixture.client)
+				require.Equal(t, "response.done", event["type"])
+				assert.Equal(t, id, event["response"].(map[string]any)["id"])
+				if tc.enabled {
+					assert.Equal(t, map[string]any{"request_id": "realtime-ws-billing", "settlement": "pending", "amount_cny": nil}, event["newapi_billing"])
+				} else {
+					assert.NotContains(t, event, "newapi_billing")
+				}
+			}
+			if tc.enabled && !tc.clientCloses {
+				event := readResponsesWSTestEvent(t, fixture.client)
+				require.Equal(t, "session.billing", event["type"])
+				bill := map[string]any{"request_id": "realtime-ws-billing", "settlement": "settled", "amount_cny": "0.002920"}
+				if !tc.hideUsage {
+					bill["usage"] = map[string]any{"input_tokens": float64(160), "output_tokens": float64(0), "cache_read_tokens": float64(20)}
+				}
+				assert.Equal(t, bill, event["newapi_billing"])
+			}
+			if !tc.clientCloses {
+				_, _, err := fixture.client.ReadMessage()
+				require.Error(t, err, "no further events after settlement")
+			}
+			fixture.closeAndWait(t)
+			assertResponsesWSAccounting(t, fixture, []int{200})
+			assert.Equal(t, 1, fixture.user.RequestCount)
+			require.NoError(t, model.DB.First(fixture.channel, fixture.channel.Id).Error)
+			assert.Equal(t, int64(200), fixture.channel.UsedQuota)
 		})
 	}
 }

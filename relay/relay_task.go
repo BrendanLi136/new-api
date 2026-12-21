@@ -28,7 +28,6 @@ import (
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
@@ -583,7 +582,7 @@ func RelayTaskFetch(c *gin.Context, relayMode int) (taskResp *dto.TaskError) {
 }
 
 func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *dto.TaskError) {
-	display := operation_setting.GetResponseBilling()
+	display := service.TaskBillingSettings(c)
 	taskId := c.Param("task_id")
 	if taskId == "" {
 		taskId = c.GetString("task_id")
@@ -649,9 +648,8 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 			return nil, service.TaskErrorWrapper(err, "marshal_response_failed", http.StatusInternalServerError)
 		}
 	}
-	if display.Enabled && c.Request.Method == http.MethodGet &&
-		(path == "/v1/videos/"+taskId || path == "/v1/video/generations/"+taskId) {
-		view := service.TaskResponseBilling(c, display, originTask)
+	if display.Enabled {
+		view := service.TaskQueryBilling(c, display, originTask)
 		obj := service.ParseBillingObject(respBody)
 		if view != nil || obj.Changed {
 			service.PrivateBillingHeaders(c.Writer.Header())

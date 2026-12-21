@@ -141,7 +141,15 @@ func RelayMidjourneyNotify(c *gin.Context) *dto.MidjourneyResponse {
 	return nil
 }
 
-func coverMidjourneyTaskDto(c *gin.Context, originTask *model.Midjourney) (midjourneyTask dto.MidjourneyDto) {
+type midjourneyTaskResponse struct {
+	dto.MidjourneyDto
+	Billing *service.ResponseBilling `json:"newapi_billing,omitempty"`
+}
+
+func coverMidjourneyTaskDto(c *gin.Context, originTask *model.Midjourney) (midjourneyTask midjourneyTaskResponse) {
+	if midjourneyTask.Billing = service.MidjourneyResponseBilling(c, originTask); midjourneyTask.Billing != nil {
+		service.PrivateBillingHeaders(c.Writer.Header())
+	}
 	midjourneyTask.MjId = originTask.MjId
 	midjourneyTask.Progress = originTask.Progress
 	midjourneyTask.PromptEn = originTask.PromptEn
@@ -267,7 +275,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	if err != nil {
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, "insert_midjourney_task_failed")
 	}
-	billingApplied, billingErr := service.SettleMidjourneyTaskBilling(info, midjourneyTask, billingPrepared)
+	billingApplied, billingErr := service.SettleMidjourneyTaskBilling(c, info, midjourneyTask, billingPrepared)
 	if billingErr != nil {
 		common.SysLog(common.LogText("error settling Midjourney quota: %s", billingErr.Error()))
 	}
@@ -302,7 +310,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	if err != nil {
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, "unmarshal_response_body_failed")
 	}
-	_, err = io.WriteString(c.Writer, common.PublicErrorFieldsJSON(string(respBody)))
+	err = writeMidjourneySubmission(c, midjourneyTask, respBody)
 	if err != nil {
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, "copy_response_body_failed")
 	}
@@ -375,7 +383,7 @@ func RelayMidjourneyTask(c *gin.Context, relayMode int) *dto.MidjourneyResponse 
 				Description: "do_request_failed",
 			}
 		}
-		var tasks []dto.MidjourneyDto
+		var tasks []midjourneyTaskResponse
 		if len(condition.IDs) != 0 {
 			originTasks := model.GetByMJIds(userId, condition.IDs)
 			for _, originTask := range originTasks {
@@ -384,7 +392,7 @@ func RelayMidjourneyTask(c *gin.Context, relayMode int) *dto.MidjourneyResponse 
 			}
 		}
 		if tasks == nil {
-			tasks = make([]dto.MidjourneyDto, 0)
+			tasks = make([]midjourneyTaskResponse, 0)
 		}
 		respBody, err = common.Marshal(tasks)
 		if err != nil {
@@ -645,7 +653,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			Description: "insert_midjourney_task_failed",
 		}
 	}
-	billingApplied, billingErr := service.SettleMidjourneyTaskBilling(relayInfo, midjourneyTask, billingPrepared)
+	billingApplied, billingErr := service.SettleMidjourneyTaskBilling(c, relayInfo, midjourneyTask, billingPrepared)
 	if billingErr != nil {
 		common.SysLog(common.LogText("error settling Midjourney quota: %s", billingErr.Error()))
 	}
@@ -684,7 +692,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	}
 	c.Writer.WriteHeader(midjResponseWithStatus.StatusCode)
 
-	_, err = io.WriteString(c.Writer, common.PublicErrorFieldsJSON(string(responseBody)))
+	err = writeMidjourneySubmission(c, midjourneyTask, responseBody)
 	if err != nil {
 		return &dto.MidjourneyResponse{
 			Code:        4,
@@ -692,6 +700,21 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		}
 	}
 	return nil
+}
+
+func writeMidjourneySubmission(c *gin.Context, task *model.Midjourney, raw []byte) error {
+	body := []byte(common.PublicErrorFieldsJSON(string(raw)))
+	if service.TaskBillingSettings(c).Enabled {
+		obj := service.ParseBillingObject(body)
+		view := service.MidjourneyResponseBilling(c, task)
+		if obj.Changed || view != nil {
+			service.PrivateBillingHeaders(c.Writer.Header())
+			c.Header("Content-Type", "application/json; charset=utf-8")
+			body = obj.WithBilling(view)
+		}
+	}
+	_, err := c.Writer.Write(body)
+	return err
 }
 
 type taskChangeParams struct {

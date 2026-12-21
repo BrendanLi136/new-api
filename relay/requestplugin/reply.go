@@ -963,7 +963,7 @@ func (w *replyWriter) finishWhole() {
 	}
 	header := w.ResponseWriter.Header()
 	hasLength := header.Get("Content-Length") != ""
-	if billing, ok := common.GetContextKey(w.c, constant.ContextKeyChatBillingWriter); ok && billing != nil && !bytes.Equal(body, answer) {
+	if billing, ok := common.GetContextKey(w.c, constant.ContextKeyResponseBillingWriter); ok && billing != nil && !bytes.Equal(body, answer) {
 		service.PrivateBillingHeaders(header)
 	}
 	if hasLength {
@@ -975,7 +975,7 @@ func (w *replyWriter) finishWhole() {
 
 // stopError is the error the client gets for the stop, and logs a failure.
 func (w *replyWriter) stopError() *types.NewAPIError {
-	if billing, ok := common.GetContextKeyType[interface{ StopBillingReply() }](w.c, constant.ContextKeyChatBillingWriter); ok {
+	if billing, ok := common.GetContextKeyType[interface{ StopBillingReply() }](w.c, constant.ContextKeyResponseBillingWriter); ok {
 		billing.StopBillingReply()
 	}
 	stop := w.check.stop

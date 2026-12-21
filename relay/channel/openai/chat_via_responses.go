@@ -145,7 +145,7 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 
 	// The client gets an aggregated JSON object, even though the upstream
 	// response supplied text/event-stream headers.
-	if helper.ChatBilling(c) != nil {
+	if helper.ResponseBillingWriter(c) != nil {
 		if resp.Header == nil {
 			resp.Header = make(http.Header)
 		}
@@ -274,7 +274,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	// The converter can synthesize a stop chunk on a truncated upstream.
 	// Track its actual terminal event independently of the accounting path.
 	var billingOutcome *relaycommon.RelayInfo
-	if billing := helper.ChatBilling(c); billing != nil {
+	if billing := helper.ResponseBillingWriter(c); billing != nil {
 		billingOutcome = &relaycommon.RelayInfo{StreamStatus: billing.ResponsesStatus()}
 	}
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {

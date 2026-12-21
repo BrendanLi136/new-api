@@ -397,11 +397,13 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 	return "openai"
 }
 
-func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) {
-	SettleTextQuota(ctx, relayInfo, usage, extraContent)
+func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) RelaySettlement {
+	result := SettleTextQuota(ctx, relayInfo, usage, extraContent)
+	recordRelaySettlement(ctx, result)
+	return result
 }
 
-func SettleTextQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) ChatSettlement {
+func SettleTextQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) RelaySettlement {
 	originUsage := usage
 	billingUsage := effectiveBillingUsage(usage)
 	if usage == nil {
@@ -562,8 +564,15 @@ func SettleTextQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *
 		Other:            other,
 	})
 	relayInfo.PerformanceOutputTokens = int64(summary.CompletionTokens)
-	return ChatSettlement{
+	var imageCount int
+	if relayInfo.ResponsesUsageInfo != nil {
+		if images := relayInfo.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolImageGeneration]; images != nil {
+			imageCount = images.CallCount
+		}
+	}
+	return RelaySettlement{
 		Quota: summary.Quota, Err: settleErr, Fallback: tieredBillingApplied && tieredResult == nil,
+		ImageCount:   imageCount,
 		MissingUsage: originUsage == nil,
 		InputTokens:  summary.PromptTokens, OutputTokens: summary.CompletionTokens, CacheReadTokens: summary.CacheTokens,
 	}

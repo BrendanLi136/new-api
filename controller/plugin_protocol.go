@@ -194,13 +194,16 @@ func serveTaskPluginProtocol(
 		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
 		return
 	}
-	if definition, known := pluginruntime.HostProtocol(pinned.Protocol); known && len(definition.DefinedModes()) > 0 && pinned.Plugin != nil {
-		background := false
-		if body, ok := protocolRequest.Body.(map[string]any); ok && body["kind"] == string(pluginruntime.BodyJSON) {
-			if requestBody, ok := body["value"].(map[string]any); ok {
-				background, _ = requestBody["background"].(bool)
-			}
+	background := false
+	if body, ok := protocolRequest.Body.(map[string]any); ok && body["kind"] == string(pluginruntime.BodyJSON) {
+		if requestBody, ok := body["value"].(map[string]any); ok {
+			background, _ = requestBody["background"].(bool)
 		}
+	}
+	// Persist this with the initial insert. Updating a stale copy of private
+	// data after submission can overwrite a concurrent final confirmation.
+	common.SetContextKey(c, constant.ContextKeyResponsesBackground, background)
+	if definition, known := pluginruntime.HostProtocol(pinned.Protocol); known && len(definition.DefinedModes()) > 0 && pinned.Plugin != nil {
 		missing := false
 		if protocolRequest.Stream && !pinned.Plugin.Meta.ProtocolSupports(pinned.Protocol, "stream") {
 			missing = true
@@ -360,19 +363,8 @@ func serveTaskPluginProtocol(
 		createdAt,
 		deps.protocolLimits,
 	)
-	background := false
-	if body, ok := protocolRequest.Body.(map[string]any); ok && body["kind"] == string(pluginruntime.BodyJSON) {
-		if requestBody, ok := body["value"].(map[string]any); ok {
-			background, _ = requestBody["background"].(bool)
-		}
-	}
+	setTaskProtocolBilling(c, outcome.Task)
 	if background {
-		outcome.Task.PrivateData.ResponsesBackground = true
-		if outcome.Task.ID != 0 {
-			if err := model.DB.Model(outcome.Task).Update("private_data", outcome.Task.PrivateData).Error; err != nil {
-				logger.LogError(c, common.LogText("persist task background flag failed: %s", err.Error()))
-			}
-		}
 		machine.SetBackground(true)
 		if !protocolRequest.Stream {
 			logger.LogDebug(
@@ -383,7 +375,7 @@ func serveTaskPluginProtocol(
 				outcome.Task.TaskID,
 				taskPluginDebugStatus(string(outcome.Task.Status)),
 			)
-			c.JSON(http.StatusOK, machine.PendingResponse(string(outcome.Task.Status)))
+			writeTaskProtocolJSON(c, http.StatusOK, machine.PendingResponse(string(outcome.Task.Status)))
 			return
 		}
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=background_stream generation=%d plugin=%q public_task_id=%q", generation, pluginKey, outcome.Task.TaskID)
@@ -424,6 +416,9 @@ func streamTaskPluginProtocol(
 		return
 	}
 	helper.SetEventStreamHeaders(c)
+	if service.TaskBillingSettings(c).Enabled {
+		service.PrivateBillingHeaders(c.Writer.Header())
+	}
 	if err = writeTaskPluginProtocolEvent(c, created); err != nil {
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=client_write_failed generation=%d plugin=%q mode=stream stage=created_event", generation, pluginKey)
 		return
@@ -496,6 +491,9 @@ func streamTaskPluginProtocol(
 				logger.LogDebug(c, "task_plugin subsystem=protocol event=client_disconnected generation=%d plugin=%q mode=stream stage=load", generation, pluginKey)
 			}
 			return
+		}
+		if task.Status.Terminal() {
+			setTaskProtocolBilling(c, task)
 		}
 		previousStatus := lastStatus
 		lastStatus = string(task.Status)
@@ -753,6 +751,7 @@ func waitTaskPluginProtocol(
 			)
 		}
 		if !loadOverloaded && (task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure) {
+			setTaskProtocolBilling(c, task)
 			if task.Status == model.TaskStatusFailure {
 				writeTaskPluginProtocolFailureResponse(c, machine, string(task.Status))
 				return
@@ -803,7 +802,7 @@ func waitTaskPluginProtocol(
 					taskPluginDebugStatus(lastStatus),
 					hookElapsed.Milliseconds(),
 				)
-				c.JSON(http.StatusOK, response)
+				writeTaskProtocolJSON(c, http.StatusOK, response)
 				logger.LogDebug(
 					c,
 					"task_plugin subsystem=protocol event=observation_complete generation=%d plugin=%q mode=nonstream reason=terminal status=%q ticks=%d",
@@ -948,6 +947,7 @@ func RetrieveTaskPluginResponse(c *gin.Context) {
 }
 
 func retrieveTaskPluginResponse(c *gin.Context, deps pluginProtocolBridgeDeps) {
+	service.TaskBillingSettings(c)
 	deps = deps.withDefaults()
 	responseID := strings.TrimSpace(c.Param("response_id"))
 	if !strings.HasPrefix(responseID, "resp_") {
@@ -1009,6 +1009,7 @@ func retrieveTaskPluginResponse(c *gin.Context, deps pluginProtocolBridgeDeps) {
 		deps.protocolLimits,
 	)
 	machine.SetBackground(task.PrivateData.ResponsesBackground)
+	setTaskProtocolBilling(c, task)
 	pinned := pluginruntime.PinnedEndpoint{
 		Generation: generation,
 		Plugin:     plugin,
@@ -1035,7 +1036,7 @@ func retrieveTaskPluginResponse(c *gin.Context, deps pluginProtocolBridgeDeps) {
 	}
 	if task.Status != model.TaskStatusSuccess {
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=retrieve_pending generation=%d plugin=%q public_task_id=%q status=%q", generationNumber, plugin.Meta.Key, task.TaskID, taskPluginDebugStatus(string(task.Status)))
-		c.JSON(http.StatusOK, machine.PendingResponse(string(task.Status)))
+		writeTaskProtocolJSON(c, http.StatusOK, machine.PendingResponse(string(task.Status)))
 		return
 	}
 
@@ -1085,7 +1086,7 @@ func retrieveTaskPluginResponse(c *gin.Context, deps pluginProtocolBridgeDeps) {
 		taskPluginDebugStatus(string(task.Status)),
 		hookElapsed.Milliseconds(),
 	)
-	c.JSON(http.StatusOK, response)
+	writeTaskProtocolJSON(c, http.StatusOK, response)
 }
 
 func writeTaskPluginResponseNotFound(c *gin.Context, responseID, reason string) {
@@ -1138,7 +1139,7 @@ func writeTaskPluginProtocolFailureResponse(
 			respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
 			return
 		}
-		c.JSON(http.StatusOK, response)
+		writeTaskProtocolJSON(c, http.StatusOK, response)
 		return
 	}
 	response, err := machine.FailureResponse(taskStatus)
@@ -1147,7 +1148,7 @@ func writeTaskPluginProtocolFailureResponse(
 		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
 		return
 	}
-	c.JSON(http.StatusOK, response)
+	writeTaskProtocolJSON(c, http.StatusOK, response)
 }
 
 func writeTaskPluginProtocolTimeoutResponse(
@@ -1161,7 +1162,7 @@ func writeTaskPluginProtocolTimeoutResponse(
 		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
 		return
 	}
-	c.JSON(http.StatusOK, response)
+	writeTaskProtocolJSON(c, http.StatusOK, response)
 }
 
 // taskPluginProtocolJSONValue encodes a task view for a hook, which receives
@@ -1216,10 +1217,43 @@ func taskPluginProtocolEventsTerminal(events []dto.PluginResponsesStreamEvent) b
 	return false
 }
 
+// Refresh the receipt from the same task snapshot used for rendering. A
+// response can start with a pending submission and finish after a poll.
+func setTaskProtocolBilling(c *gin.Context, task *model.Task) {
+	display := service.TaskBillingSettings(c)
+	if display.Enabled {
+		common.SetContextKey(c, constant.ContextKeyTaskProtocolBilling, service.TaskResponseBilling(c, display, task))
+	}
+}
+
+func writeTaskProtocolJSON(c *gin.Context, status int, body any) {
+	view, _ := common.GetContextKeyType[*service.ResponseBilling](c, constant.ContextKeyTaskProtocolBilling)
+	if data, ok := body.(map[string]any); ok && service.TaskBillingSettings(c).Enabled {
+		delete(data, "newapi_billing")
+		if view != nil {
+			service.PrivateBillingHeaders(c.Writer.Header())
+			data["newapi_billing"] = view
+		}
+	} else if view != nil {
+		if raw, err := common.Marshal(body); err == nil {
+			service.PrivateBillingHeaders(c.Writer.Header())
+			c.Data(status, "application/json; charset=utf-8", service.ParseBillingObject(raw).WithBilling(view))
+			return
+		}
+	}
+	c.JSON(status, body)
+}
+
 func writeTaskPluginProtocolEvent(c *gin.Context, event dto.PluginResponsesStreamEvent) error {
 	encoded, err := common.Marshal(event)
 	if err != nil {
 		return err
+	}
+	switch event.Type {
+	case "response.completed", "response.failed", "response.incomplete":
+		if view, _ := common.GetContextKeyType[*service.ResponseBilling](c, constant.ContextKeyTaskProtocolBilling); view != nil {
+			encoded = service.ParseBillingObject(encoded).WithBilling(view)
+		}
 	}
 	if _, err = c.Writer.Write([]byte("event: " + event.Type + "\n")); err != nil {
 		return err

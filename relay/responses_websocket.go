@@ -30,6 +30,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -243,6 +244,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 }
 
 func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState, create responsesWSCreateRequest) (apiErr *types.NewAPIError) {
+	display := operation_setting.GetResponseBilling()
 	policy := service.RequestPolicy(c)
 	modelName := create.Request.Model
 	started := time.Now()
@@ -437,6 +439,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	}
 
 	accumulator := service.NewResponsesUsageAccumulator(info)
+	if snap := info.TieredBillingSnapshot; snap != nil {
+		display.QuotaPerUnit = snap.QuotaPerUnit
+	}
 	info.StreamStatus = relaycommon.NewStreamStatus()
 	info.StreamStatus.RequireTerminal()
 	common.SetContextKey(c, appconstant.ContextKeyResponseStreamStatus, info.StreamStatus)
@@ -463,6 +468,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				return nil
 			}
 			info.SetFirstResponseTime()
+			if display.Enabled && incoming.kind == websocket.TextMessage {
+				incoming.body = service.ParseBillingObject(incoming.body).Body
+			}
 			var event struct {
 				dto.ResponsesStreamResponse
 				StreamID string `json:"stream_id"`
@@ -553,7 +561,16 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				}
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 				state.terminal = terminalOf(incoming)
-				ConsumeResponsesQuota(c, info, accumulator.Finish())
+				result := ConsumeResponsesQuota(c, info, accumulator.Finish())
+				// Every create has its own billing session and request ID. The
+				// socket sends this event only after middleware has finished.
+				outcome := info.StreamStatus.OutcomeSnapshot()
+				if display.Enabled && stopErr == nil && state.terminal.kind == websocket.TextMessage &&
+					outcome.Response == relaycommon.ResponseOutcomeCompleted && !outcome.HasErrors &&
+					!info.PerformanceBusinessRejection && c.Request.Context().Err() == nil {
+					view := service.RelayResponseBilling(display, c.GetString(common.RequestIdKey), &result)
+					state.terminal.body = service.ParseBillingObject(state.terminal.body).WithBilling(view)
+				}
 				return nil
 			}
 			if stopErr == nil {

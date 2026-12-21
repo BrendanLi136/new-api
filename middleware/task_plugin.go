@@ -1463,6 +1463,7 @@ func resolvedTaskPluginIDs(value any) ([]string, bool) {
 }
 
 func renderTaskPluginQuery(c *gin.Context, pinned pluginruntime.PinnedRoute, requestContext pluginruntime.RouteRequestContext, query *taskPluginQuery) {
+	display := service.TaskBillingSettings(c)
 	generation := uint64(0)
 	if pinned.Generation != nil {
 		generation = pinned.Generation.Number
@@ -1558,7 +1559,22 @@ func renderTaskPluginQuery(c *gin.Context, pinned pluginruntime.PinnedRoute, req
 		time.Since(renderStarted).Milliseconds(),
 	)
 	c.Abort()
-	if replyErr := WriteNativeReply(c, http.StatusOK, result); replyErr != nil {
+	var billing *nativeTaskBilling
+	if display.Enabled {
+		billing = &nativeTaskBilling{}
+		if len(taskIDs) == 1 {
+			billing.single = service.TaskQueryBilling(c, display, tasksByID[taskIDs[0]])
+		}
+		if multiple {
+			billing.batch = make(map[string]*service.ResponseBilling)
+			for id, task := range tasksByID {
+				if view := service.TaskQueryBilling(c, display, task); view != nil {
+					billing.batch[id] = view
+				}
+			}
+		}
+	}
+	if replyErr := writeNativeReply(c, http.StatusOK, result, billing); replyErr != nil {
 		logger.LogWarn(c, common.LogText("task_plugin subsystem=query event=render_failed generation=%d plugin=%q renderer=%q err=%q", generation, pinned.Plugin.Meta.Key, renderer, replyErr.Error()))
 		abortTaskPluginRouteError(c, http.StatusInternalServerError)
 	}
@@ -1567,6 +1583,63 @@ func renderTaskPluginQuery(c *gin.Context, pinned pluginruntime.PinnedRoute, req
 // nativeReplyHeaders are the headers a reply wrapper may set: a redirect
 // target and a retry hint.
 var nativeReplyHeaders = []string{"Location", "Retry-After"}
+
+type nativeTaskBilling struct {
+	single *service.ResponseBilling
+	batch  map[string]*service.ResponseBilling
+}
+
+// Apply after the presenter and wrapper validation, never to plugin inputs
+// or the wrapper itself. A batch can be filtered or reordered by the plugin,
+// so match each item by its public ID, never by the order of the request.
+func (b *nativeTaskBilling) attach(c *gin.Context, body any) {
+	if b == nil {
+		return
+	}
+	object, _ := body.(map[string]any)
+	delete(object, "newapi_billing")
+	if b.batch != nil {
+		items, _ := body.([]any)
+		if object != nil {
+			items, _ = object["data"].([]any)
+		}
+		for _, item := range items {
+			entry, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			delete(entry, "newapi_billing")
+			id, _ := entry["task_id"].(string)
+			if id == "" {
+				id, _ = entry["id"].(string)
+			}
+			if view := b.batch[id]; view != nil {
+				service.PrivateBillingHeaders(c.Writer.Header())
+				entry["newapi_billing"] = view
+			}
+		}
+		if items != nil || b.single == nil {
+			return
+		}
+	}
+	if b.single == nil {
+		return
+	}
+	service.PrivateBillingHeaders(c.Writer.Header())
+	if object != nil {
+		object["newapi_billing"] = b.single
+	} else {
+		c.Writer.Header().Add("Access-Control-Expose-Headers", service.ResponseBillingHeader)
+		service.SetBillingHeader(c.Writer.Header(), b.single)
+	}
+}
+
+func WriteNativeTaskReply(c *gin.Context, status int, value any, view *service.ResponseBilling) error {
+	if !service.TaskBillingSettings(c).Enabled {
+		return WriteNativeReply(c, status, value)
+	}
+	return writeNativeReply(c, status, value, &nativeTaskBilling{single: view})
+}
 
 // WriteNativeReply writes what a native presenter returned. A value is the
 // JSON body of a reply with the given status (200 for submit and query
@@ -1577,13 +1650,14 @@ var nativeReplyHeaders = []string{"Location", "Retry-After"}
 // only Location and Retry-After, and a wrapper without __body sends no body.
 // An invalid wrapper is an error and writes nothing.
 func WriteNativeReply(c *gin.Context, status int, value any) error {
-	wrapper, ok := value.(map[string]any)
-	if !ok {
-		c.JSON(status, value)
-		return nil
-	}
+	return writeNativeReply(c, status, value, nil)
+}
+
+func writeNativeReply(c *gin.Context, status int, value any, billing *nativeTaskBilling) error {
+	wrapper, _ := value.(map[string]any)
 	rawStatus, isWrapper := wrapper["__status"]
 	if !isWrapper {
+		billing.attach(c, value)
 		c.JSON(status, value)
 		return nil
 	}
@@ -1626,9 +1700,11 @@ func WriteNativeReply(c *gin.Context, status int, value any) error {
 		c.Header(name, headerValue)
 	}
 	if body, hasBody := wrapper["__body"]; hasBody {
+		billing.attach(c, body)
 		c.JSON(status, body)
 		return nil
 	}
+	billing.attach(c, nil)
 	c.Status(status)
 	c.Writer.WriteHeaderNow()
 	return nil

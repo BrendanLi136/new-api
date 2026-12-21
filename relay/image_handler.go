@@ -32,6 +32,7 @@ type outboundImageCounter interface {
 func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
 	info.BillingImageCount = nil
+	info.ObservedImageCount = 0
 	info.ImageRequestCount = 0
 
 	imageReq, ok := info.Request.(*dto.ImageRequest)
@@ -232,11 +233,14 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		imageN = common.QuotaRound(count)
 	}
 
-	if usage.(*dto.Usage).TotalTokens == 0 {
-		usage.(*dto.Usage).TotalTokens = 1
+	imageUsage := usage.(*dto.Usage)
+	// The legacy minimum is a pricing input, not upstream token usage.
+	promptTokens := imageUsage.PromptTokens
+	if imageUsage.TotalTokens == 0 {
+		imageUsage.TotalTokens = 1
 	}
-	if usage.(*dto.Usage).PromptTokens == 0 {
-		usage.(*dto.Usage).PromptTokens = 1
+	if imageUsage.PromptTokens == 0 {
+		imageUsage.PromptTokens = 1
 	}
 
 	quality := request.Quality
@@ -256,6 +260,18 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		logContent = append(logContent, common.NewMessage("Image count {{count}}", map[string]any{"count": imageN}))
 	}
 
-	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
+	result := service.SettleTextQuota(c, info, imageUsage, logContent)
+	if writer := helper.ResponseBillingWriter(c); writer != nil {
+		result.ImageCount = info.ObservedImageCount
+		if result.ImageCount == 0 && (info.PriceData.UsePrice ||
+			info.TieredBillingSnapshot != nil && info.TieredBillingSnapshot.EstimatedImageCount != nil) {
+			result.ImageCount = imageN
+		}
+		if promptTokens == 0 {
+			result.InputTokens = 0
+			result.MissingUsage = result.OutputTokens == 0
+		}
+		writer.SetSettlement(result)
+	}
 	return nil
 }

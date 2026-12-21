@@ -8,6 +8,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -16,16 +17,28 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-// ChatSettlement is the result of the original charge, independent of whether
+// RelaySettlement is the result of the original charge, independent of whether
 // the consume log was enabled or its insertion succeeded.
-type ChatSettlement struct {
+type RelaySettlement struct {
 	Quota           int
 	InputTokens     int
 	OutputTokens    int
 	CacheReadTokens int
+	ImageCount      int
 	MissingUsage    bool
 	Fallback        bool
 	Err             error
+}
+
+// Publish the outcome only to the writer of this attempt. All transports
+// share the original settlement, even when consumption logging is disabled.
+func recordRelaySettlement(c *gin.Context, result RelaySettlement) {
+	if c == nil {
+		return
+	}
+	if writer, ok := common.GetContextKeyType[interface{ SetSettlement(RelaySettlement) }](c, constant.ContextKeyResponseBillingWriter); ok {
+		writer.SetSettlement(result)
+	}
 }
 
 type ResponseBilling struct {
@@ -62,9 +75,9 @@ func (b *ResponseBilling) settle(quota int, unit, rate float64) bool {
 	return true
 }
 
-// ChatResponseBilling is also used for an unwritten JSON error after billing
+// RelayResponseBilling is also used for an unwritten JSON error after billing
 // preparation, where the final amount is deliberately unknown.
-func ChatResponseBilling(settings operation_setting.ResponseBillingSnapshot, requestID string, result *ChatSettlement) *ResponseBilling {
+func RelayResponseBilling(settings operation_setting.ResponseBillingSnapshot, requestID string, result *RelaySettlement) *ResponseBilling {
 	if !settings.Enabled || strings.TrimSpace(requestID) == "" || !validDisplayRates(settings.QuotaPerUnit, settings.USDExchangeRate) {
 		return nil
 	}
@@ -87,6 +100,12 @@ func ChatResponseBilling(settings operation_setting.ResponseBillingSnapshot, req
 			CacheReadTokens: max(result.CacheReadTokens, 0),
 		}
 	}
+	if settings.IncludeUsage && result.ImageCount > 0 && result.ImageCount <= dto.MaxImageN {
+		if view.Usage == nil {
+			view.Usage = &ResponseBillingUsage{}
+		}
+		view.Usage.ImageCount = &result.ImageCount
+	}
 	return view
 }
 
@@ -107,19 +126,42 @@ func NewTaskBillingSettlement(settings operation_setting.ResponseBillingSnapshot
 	}
 }
 
+// TaskBillingSettings freezes the display policy across a potentially long
+// submission, streamed native response, polling and final rendering.
+func TaskBillingSettings(c *gin.Context) operation_setting.ResponseBillingSnapshot {
+	if settings, ok := common.GetContextKeyType[operation_setting.ResponseBillingSnapshot](c, constant.ContextKeyTaskBillingSettings); ok {
+		return settings
+	}
+	settings := operation_setting.GetResponseBilling()
+	common.SetContextKey(c, constant.ContextKeyTaskBillingSettings, settings)
+	return settings
+}
+
+// TaskQueryBilling also guards POST queries from dynamic native routes.
+// The task itself is user-visible. Its bill is scoped to the original token.
+func TaskQueryBilling(c *gin.Context, settings operation_setting.ResponseBillingSnapshot, task *model.Task) *ResponseBilling {
+	if task == nil || task.UserId <= 0 || c.GetInt("id") != task.UserId ||
+		task.PrivateData.TokenId <= 0 || c.GetInt("token_id") != task.PrivateData.TokenId {
+		return nil
+	}
+	return taskBillingView(settings, task)
+}
+
 // TaskResponseBilling uses the submit request ID, never the current GET's.
-// Only the submitting API token may read this field on a user-owned task.
 func TaskResponseBilling(c *gin.Context, settings operation_setting.ResponseBillingSnapshot, task *model.Task) *ResponseBilling {
+	if c.Request.Method == http.MethodGet {
+		return TaskQueryBilling(c, settings, task)
+	}
+	if task == nil || task.PrivateData.Execution == nil || c.GetString(common.RequestIdKey) != task.PrivateData.Execution.RequestID {
+		return nil
+	}
+	return taskBillingView(settings, task)
+}
+
+func taskBillingView(settings operation_setting.ResponseBillingSnapshot, task *model.Task) *ResponseBilling {
 	saved, execution := task.PrivateData.BillingSettlement, task.PrivateData.Execution
 	if !settings.Enabled || saved == nil || saved.Version != model.TaskBillingSettlementVersion ||
 		execution == nil || strings.TrimSpace(execution.RequestID) == "" || strings.TrimSpace(task.TaskID) == "" {
-		return nil
-	}
-	if c.Request.Method == http.MethodGet {
-		if task.UserId <= 0 || c.GetInt("id") != task.UserId || task.PrivateData.TokenId <= 0 || c.GetInt("token_id") != task.PrivateData.TokenId {
-			return nil
-		}
-	} else if c.Request.Method != http.MethodPost || c.GetString(common.RequestIdKey) != execution.RequestID {
 		return nil
 	}
 	unit, unitErr := strconv.ParseFloat(saved.QuotaPerUnit, 64)
@@ -145,12 +187,78 @@ func TaskResponseBilling(c *gin.Context, settings operation_setting.ResponseBill
 	return view
 }
 
+// Legacy Midjourney jobs do not have a Task.PrivateData column. Persist
+// only conversion inputs and the quota actually applied to both balances.
+type midjourneyReceipt struct {
+	RequestID       string  `json:"request_id"`
+	Quota           int     `json:"quota"`
+	QuotaPerUnit    float64 `json:"quota_per_unit"`
+	USDExchangeRate float64 `json:"usd_exchange_rate"`
+}
+
+func newMidjourneyReceipt(c *gin.Context, quota int) *string {
+	display := TaskBillingSettings(c)
+	requestID := c.GetString(common.RequestIdKey)
+	if !display.Enabled || strings.TrimSpace(requestID) == "" || !validDisplayRates(display.QuotaPerUnit, display.USDExchangeRate) {
+		return nil
+	}
+	raw, err := common.Marshal(midjourneyReceipt{RequestID: requestID, Quota: quota, QuotaPerUnit: display.QuotaPerUnit, USDExchangeRate: display.USDExchangeRate})
+	if err != nil {
+		common.SysError(common.LogText("could not encode response billing: %v", err))
+		return nil
+	}
+	return common.GetPointer(string(raw))
+}
+
+func MidjourneyResponseBilling(c *gin.Context, task *model.Midjourney) *ResponseBilling {
+	if task.BillingReceipt == nil || task.MjId == "" || task.UserId <= 0 || c.GetInt("id") != task.UserId ||
+		task.TokenId <= 0 || c.GetInt("token_id") != task.TokenId || !TaskBillingSettings(c).Enabled {
+		return nil
+	}
+	var saved midjourneyReceipt
+	if common.UnmarshalJsonStr(*task.BillingReceipt, &saved) != nil || strings.TrimSpace(saved.RequestID) == "" ||
+		!validDisplayRates(saved.QuotaPerUnit, saved.USDExchangeRate) {
+		return nil
+	}
+	view := &ResponseBilling{RequestID: saved.RequestID, TaskID: task.MjId, Settlement: "pending"}
+	// Failure is persisted before its refund. A nonzero quota at this
+	// point is still unsettled, even when the provider says 100%.
+	if (task.Status == "SUCCESS" && task.Quota == saved.Quota) || (task.Status == "FAILURE" && task.Quota == 0) {
+		if !view.settle(task.Quota, saved.QuotaPerUnit, saved.USDExchangeRate) {
+			return nil
+		}
+	}
+	return view
+}
+
 func PrivateBillingHeaders(header http.Header) {
 	header.Set("Cache-Control", "private, no-store")
 	header.Del("Content-Length")
 	for _, key := range []string{"ETag", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest"} {
 		header.Del(key)
 	}
+}
+
+// Binary audio, captions and other non-object responses must retain their
+// exact byte representation. Streaming bodies use the same key as a trailer.
+const ResponseBillingHeader = "X-Newapi-Billing"
+
+func DeclareBillingTrailer(header http.Header) {
+	PrivateBillingHeaders(header)
+	header.Del(ResponseBillingHeader)
+	header.Add("Trailer", ResponseBillingHeader)
+}
+
+func SetBillingHeader(header http.Header, view *ResponseBilling) {
+	if view == nil {
+		return
+	}
+	raw, err := common.Marshal(view)
+	if err != nil {
+		common.SysError(common.LogText("could not encode response billing: %v", err))
+		return
+	}
+	header.Set(ResponseBillingHeader, string(raw))
 }
 
 // BillingObject keeps all other members (including duplicate keys and large

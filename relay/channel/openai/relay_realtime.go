@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
@@ -55,6 +56,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 		return types.NewError(errors.New("invalid websocket connection"), types.ErrorCodeBadResponse), nil
 	}
 	info.IsStream = true
+	pending, display := common.GetContextKeyType[*service.ResponseBilling](c, constant.ContextKeyRealtimeBilling)
 	client, upstream := info.ClientWs, info.TargetWs
 	var relayErr error
 	write := func(conn *websocket.Conn, message []byte) {
@@ -133,6 +135,18 @@ session:
 		}
 
 		info.SetFirstResponseTime()
+		if display {
+			// Only the gateway can issue a session bill. Keep the provider's
+			// native usage and all unrelated event fields intact.
+			if event.Type == "session.billing" {
+				continue
+			}
+			obj := service.ParseBillingObject(message)
+			message = obj.Body
+			if event.Type == dto.RealtimeEventTypeResponseDone && !obj.HasError {
+				message = obj.WithBilling(pending)
+			}
+		}
 		var usage *dto.RealtimeUsage
 		turnQuota := 0
 		switch event.Type {

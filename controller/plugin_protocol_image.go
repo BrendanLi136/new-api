@@ -107,8 +107,11 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 		}
 	}
 	task := outcome.Task
+	setTaskProtocolBilling(c, task)
 	if task.Status != model.TaskStatusSuccess && task.Status != model.TaskStatusFailure {
-		if taskErr = waitTaskPluginImageTask(c, task, deps); taskErr != nil {
+		taskErr = waitTaskPluginImageTask(c, task, deps)
+		setTaskProtocolBilling(c, task)
+		if taskErr != nil {
 			if c.Request.Context().Err() == nil {
 				respondTaskPluginImageError(c, taskErr)
 			}
@@ -178,7 +181,7 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 			item["b64_json"] = encoded
 		}
 	}
-	c.JSON(http.StatusOK, response)
+	writeTaskProtocolJSON(c, http.StatusOK, response)
 }
 
 // waitTaskPluginImageTask polls an asynchronous image task inside the client
@@ -205,6 +208,19 @@ func waitTaskPluginImageTask(c *gin.Context, task *model.Task, deps pluginProtoc
 			continue
 		}
 		if task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
+			// A background poller may have won the status update. Never
+			// present a competing in-memory result as a confirmed charge.
+			if task.ID > 0 && task.PrivateData.BillingSettlement != nil {
+				stored, exists, err := deps.loadTask(ctx, task.UserId, task.Platform, task.TaskID)
+				if err == nil && exists && stored != nil {
+					*task = *stored
+					if !task.Status.Terminal() {
+						continue
+					}
+				} else {
+					task.PrivateData.BillingSettlement = nil
+				}
+			}
 			return nil
 		}
 	}
@@ -265,7 +281,7 @@ func respondTaskPluginImageError(c *gin.Context, taskErr *dto.TaskError) {
 	if status < http.StatusInternalServerError {
 		errorType = "invalid_request_error"
 	}
-	c.JSON(status, gin.H{"error": gin.H{
+	writeTaskProtocolJSON(c, status, map[string]any{"error": gin.H{
 		"message": common.MessageWithRequestId(message, c.GetString(common.RequestIdKey)),
 		"type":    errorType,
 		"code":    code,

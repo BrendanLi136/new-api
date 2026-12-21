@@ -214,7 +214,7 @@ func SetEventStreamHeaders(c *gin.Context) {
 	c.Writer.Header().Set("Transfer-Encoding", "chunked")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	writer := &streamResponseWriter{ResponseWriter: c.Writer}
-	if billing := ChatBilling(c); billing != nil {
+	if billing := ResponseBillingWriter(c); billing != nil {
 		billing.beginStream(writer)
 	}
 	c.Writer = writer
@@ -300,7 +300,7 @@ func ObjectData(c *gin.Context, object any) error {
 }
 
 func Done(c *gin.Context) {
-	if billing := ChatBilling(c); billing != nil {
+	if billing := ResponseBillingWriter(c); billing != nil {
 		billing.allowDone = true
 	}
 	_ = StringData(c, "[DONE]")

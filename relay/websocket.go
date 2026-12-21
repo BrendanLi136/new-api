@@ -5,17 +5,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/wsmanager"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
 
-func WssHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
+func WssHelper(c *gin.Context, info *relaycommon.RelayInfo, display operation_setting.ResponseBillingSnapshot) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
 
 	adaptor := GetAdaptor(info.ApiType)
@@ -50,12 +54,23 @@ func WssHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.
 		defer unregister()
 	}
 
+	requestID := c.GetString(common.RequestIdKey)
+	if display.Enabled {
+		common.SetContextKey(c, constant.ContextKeyRealtimeBilling, service.RelayResponseBilling(display, requestID, nil))
+	}
 	usage, newAPIError := adaptor.DoResponse(c, nil, info)
 	if newAPIError != nil {
 		// reset status code 重置状态码
 		service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 		return newAPIError
 	}
-	service.PostWssConsumeQuota(c, info, info.UpstreamModelName, usage.(*dto.RealtimeUsage), nil)
+	result := service.PostWssConsumeQuota(c, info, info.UpstreamModelName, usage.(*dto.RealtimeUsage), nil)
+	// response.done only reserves usage. The session can report a final
+	// amount once, and only if the downstream connection is still writable.
+	if bill := service.RelayResponseBilling(display, requestID, &result); bill != nil {
+		if info.ClientWs.SetWriteDeadline(time.Now().Add(5*time.Second)) == nil {
+			_ = helper.WssObject(c, info.ClientWs, gin.H{"type": "session.billing", "newapi_billing": bill})
+		}
+	}
 	return nil
 }

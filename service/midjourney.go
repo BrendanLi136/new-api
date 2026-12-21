@@ -38,6 +38,7 @@ func PrepareMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.
 	task.Quota = 0
 	task.TokenId = 0
 	task.BillingChannelId = 0
+	task.BillingReceipt = nil
 	if !shouldBill {
 		return false, nil
 	}
@@ -60,7 +61,7 @@ func PrepareMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.
 }
 
 // SettleMidjourneyTaskBilling charges a persisted legacy task and records the applied stages.
-func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.Midjourney, prepared bool) (bool, error) {
+func SettleMidjourneyTaskBilling(c *gin.Context, relayInfo *relaycommon.RelayInfo, task *model.Midjourney, prepared bool) (bool, error) {
 	if !prepared {
 		return false, nil
 	}
@@ -85,8 +86,12 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 	task.TokenId = 0
 	if result.TokenApplied {
 		task.TokenId = relayInfo.TokenId
+		if billingErr == nil && c != nil {
+			task.BillingReceipt = newMidjourneyReceipt(c, task.Quota)
+		}
 	}
 	if updateErr := task.UpdateBillingState(); updateErr != nil {
+		task.BillingReceipt = nil
 		return true, errors.Join(billingErr, fmt.Errorf("update Midjourney billing state: %w", updateErr))
 	}
 	return true, billingErr
@@ -108,8 +113,11 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 		tokenKey := resolveTokenKey(ctx, task.TokenId, task.MjId)
 		if tokenKey != "" {
 			if err := model.IncreaseTokenQuota(task.TokenId, tokenKey, quota); err != nil {
+				task.BillingReceipt = nil
 				logger.LogWarn(ctx, common.LogText("failed to refund Midjourney token quota, task %s: %s", task.MjId, err.Error()))
 			}
+		} else {
+			task.BillingReceipt = nil
 		}
 	}
 

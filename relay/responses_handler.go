@@ -105,10 +105,9 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 
 // ConsumeResponsesQuota applies the same settlement dispatch to HTTP and
 // WebSocket Responses usage. Compact requests keep their separate repricing.
-func ConsumeResponsesQuota(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) {
+func ConsumeResponsesQuota(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) service.RelaySettlement {
 	if strings.HasPrefix(info.OriginModelName, "gpt-4o-audio") {
-		service.PostAudioConsumeQuota(c, info, usage, nil)
-		return
+		return service.PostAudioConsumeQuota(c, info, usage, nil)
 	}
-	service.PostTextConsumeQuota(c, info, usage, nil)
+	return service.PostTextConsumeQuota(c, info, usage, nil)
 }

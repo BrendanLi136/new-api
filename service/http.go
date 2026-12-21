@@ -30,7 +30,8 @@ func CloseResponseBodyGracefully(httpResponse *http.Response) {
 // ID). When the upstream header is X-Oneapi-Request-Id, the value is captured
 // into the Gin context for later logging.
 func ShouldCopyUpstreamHeader(c *gin.Context, k string, v []string) bool {
-	if strings.EqualFold(k, "Content-Length") {
+	if strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, ResponseBillingHeader) ||
+		strings.EqualFold(k, http.TrailerPrefix+ResponseBillingHeader) {
 		return false
 	}
 	if strings.EqualFold(k, common.RequestIdKey) {
@@ -66,8 +67,8 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 	c.Writer.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
 	// This copy already treats a write failure as a transport error. A
 	// checked write elsewhere must stay synchronous even on the same route.
-	if billing, ok := common.GetContextKeyType[interface{ AllowBillingJSON() }](c, constant.ContextKeyChatBillingWriter); ok {
-		billing.AllowBillingJSON()
+	if billing, ok := common.GetContextKeyType[interface{ AllowBillingBody() }](c, constant.ContextKeyResponseBillingWriter); ok {
+		billing.AllowBillingBody()
 	}
 
 	// Write header with status code (this sends the headers)

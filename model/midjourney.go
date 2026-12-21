@@ -24,8 +24,9 @@ type Midjourney struct {
 	Buttons     string `json:"buttons"`
 	Properties  string `json:"properties"`
 
-	TokenId          int `json:"-" gorm:"default:0"`
-	BillingChannelId int `json:"-" gorm:"default:0"`
+	TokenId          int     `json:"-" gorm:"default:0"`
+	BillingChannelId int     `json:"-" gorm:"default:0"`
+	BillingReceipt   *string `json:"-" gorm:"type:text"`
 }
 
 // TaskQueryParams 用于包含所有搜索条件的结构体，可以根据需求添加更多字段
@@ -168,14 +169,13 @@ func (midjourney *Midjourney) Insert() error {
 }
 
 func (midjourney *Midjourney) Update() error {
-	var err error
-	err = DB.Save(midjourney).Error
-	return err
+	// A provider notification may have loaded the row before settlement.
+	return DB.Model(midjourney).Select("*").Omit("quota", "token_id", "billing_channel_id", "billing_receipt").Updates(midjourney).Error
 }
 
 func (midjourney *Midjourney) UpdateBillingState() error {
 	return DB.Model(midjourney).
-		Select("quota", "token_id", "billing_channel_id").
+		Select("quota", "token_id", "billing_channel_id", "billing_receipt").
 		Updates(midjourney).Error
 }
 
@@ -192,7 +192,8 @@ func (midjourney *Midjourney) GetBillingChannelId() int {
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
 // Uses Model().Select("*").Updates() to avoid GORM Save()'s INSERT fallback.
 func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) {
-	result := DB.Model(midjourney).Where("status = ?", fromStatus).Select("*").Updates(midjourney)
+	result := DB.Model(midjourney).Where("status = ?", fromStatus).Select("*").
+		Omit("quota", "token_id", "billing_channel_id", "billing_receipt").Updates(midjourney)
 	if result.Error != nil {
 		return false, result.Error
 	}

@@ -101,6 +101,7 @@ export function buildSubmitRequest(){return {}} export function parseSubmitRespo
 // The submit presenter may answer with the vendor's status; a native route that
 // already relayed the vendor's event stream gets nothing more.
 func TestPresentTaskSubmissionHonorsReplyWrapperAndRelayedStreams(t *testing.T) {
+	enableResponseBilling(t)
 	plugin, err := pluginruntime.CompilePlugin(`
 export const meta = {apiVersion:1,key:"accepted-test",name:"Accepted",version:"1.0.0",author:{name:"Test"},models:["model"],fetchMode:"per_task",routes:[{method:"POST",path:"/vendor/jobs",type:"submit",decode:"decode",render:"created"}]};
 export const native = {decode:function(ctx){return {kind:"submit",model:"model",requestBody:ctx.body.value};},created:function(ctx,task){return {__status:202,__body:{id:task.task_id}};}};
@@ -113,19 +114,24 @@ export function buildSubmitRequest(){return {}} export function parseSubmitRespo
 		c.Set(pluginruntime.ContextKeyPinnedRoute, pluginruntime.PinnedRoute{Plugin: plugin, Route: plugin.Meta.Routes[0]})
 		c.Set(pluginruntime.ContextKeyRouteRequest, pluginruntime.RouteRequestContext{Path: "/vendor/jobs", Method: http.MethodPost, Body: map[string]any{"kind": "json", "value": map[string]any{"model": "model"}}})
 		if written {
+			service.DeclareBillingTrailer(c.Writer.Header())
 			_, _ = c.Writer.WriteString("data: {}\n\n")
 		}
-		presentTaskSubmission(c, &taskSubmissionOutcome{Result: &relay.TaskSubmitResult{}, Task: &model.Task{TaskID: "task_public"}, RelayInfo: &relaycommon.RelayInfo{}})
+		presentTaskSubmission(c, &taskSubmissionOutcome{
+			Result: &relay.TaskSubmitResult{}, Task: &model.Task{TaskID: "task_public"}, RelayInfo: &relaycommon.RelayInfo{},
+			Billing: &service.ResponseBilling{RequestID: "submit", TaskID: "task_public", Settlement: "pending"},
+		})
 	}
 
 	accepted := httptest.NewRecorder()
 	present(accepted, false)
 	assert.Equal(t, http.StatusAccepted, accepted.Code)
-	assert.JSONEq(t, `{"id":"task_public"}`, accepted.Body.String())
+	assert.JSONEq(t, `{"id":"task_public","newapi_billing":{"request_id":"submit","task_id":"task_public","settlement":"pending","amount_cny":null}}`, accepted.Body.String())
 
 	streamed := httptest.NewRecorder()
 	present(streamed, true)
 	assert.Equal(t, "data: {}\n\n", streamed.Body.String())
+	assert.JSONEq(t, `{"request_id":"submit","task_id":"task_public","settlement":"pending","amount_cny":null}`, streamed.Result().Trailer.Get(service.ResponseBillingHeader))
 }
 
 func TestPresentTaskSubmissionFallbackUsesPersistedPublicID(t *testing.T) {
@@ -568,6 +574,7 @@ func setupTaskBillingDatabase(t *testing.T) *gorm.DB {
 		&model.User{},
 		&model.Channel{},
 		&model.Task{},
+		&model.Midjourney{},
 		&model.Log{},
 		&model.Token{},
 		&model.SubscriptionPlan{},
@@ -1141,6 +1148,8 @@ func TestTaskBillingHostReceipts(t *testing.T) {
 		{path: "/v1/videos/source/remix"},
 		{path: "/v1/tasks/custom", native: true},
 		{path: "/v1/images/generations"},
+		{path: "/v1/images/edits", immediate: true},
+		{path: "/v1/responses", immediate: true},
 		{path: "/v1/videos", disabled: true},
 		{path: "/v1/tasks/confirmation-failure", immediate: true, writeFailure: true},
 	} {
@@ -1188,7 +1197,7 @@ func TestTaskBillingHostReceipts(t *testing.T) {
 			assert.NotContains(t, body, "upstream_private")
 			var stored model.Task
 			require.NoError(t, db.First(&stored, outcome.Task.ID).Error)
-			if tc.native || tc.disabled || tc.path == "/v1/images/generations" {
+			if tc.disabled {
 				assert.NotContains(t, body, "newapi_billing")
 				assert.Nil(t, stored.PrivateData.BillingSettlement)
 				return

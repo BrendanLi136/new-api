@@ -2,9 +2,11 @@ package controller
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -21,8 +23,10 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -542,7 +546,7 @@ export function report(ctx,record){utils.fetch({url:ctx.config.url,method:"POST"
 				assert.Contains(t, body, "reply.blocked")
 			} else {
 				require.Equal(t, 200, recorder.Code, body)
-				if tc.off || tc.playground {
+				if tc.off {
 					assert.Equal(t, chat, body)
 				} else {
 					assert.NotContains(t, body, "upstream")
@@ -605,6 +609,264 @@ export function report(ctx,record){utils.fetch({url:ctx.config.url,method:"POST"
 				assert.Equal(t, 35, logs[0].PromptTokens)
 				assert.Equal(t, 15, logs[0].CompletionTokens)
 			}
+		})
+	}
+}
+
+func TestRelayBillingMidjourney(t *testing.T) {
+	db := setupTaskBillingDatabase(t)
+	enableResponseBilling(t)
+	user := model.User{Username: "mj-billing", Quota: 10000, Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "mj-test-token", Name: "client", RemainQuota: 10000, Status: common.TokenStatusEnabled}
+	require.NoError(t, db.Create(&token).Error)
+	ch := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "mj", Group: "default", Key: "test-key"}
+	require.NoError(t, db.Create(&ch).Error)
+	info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, UserQuota: user.Quota, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: ch.Id}}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set(common.RequestIdKey, "mj-submit")
+	c.Set("id", user.Id)
+	c.Set("token_id", token.Id)
+	task := &model.Midjourney{UserId: user.Id, MjId: "mj-public", ChannelId: ch.Id, Action: "IMAGINE"}
+	prepared, err := service.PrepareMidjourneyTaskBilling(info, task, 50, true)
+	require.NoError(t, err)
+	require.True(t, prepared)
+	require.NoError(t, task.Insert())
+	stale := *task
+	billed, err := service.SettleMidjourneyTaskBilling(c, info, task, prepared)
+	require.NoError(t, err)
+	require.True(t, billed)
+	view := service.MidjourneyResponseBilling(c, task)
+	require.NotNil(t, view)
+	assert.Equal(t, "pending", view.Settlement)
+	assert.Nil(t, view.AmountCNY)
+	query := func(tokenID int, batch bool) string {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("id", user.Id)
+		ctx.Set("token_id", tokenID)
+		ctx.Set(common.RequestIdKey, "mj-query")
+		ctx.Params = gin.Params{{Key: "id", Value: task.MjId}}
+		mode := relayconstant.RelayModeMidjourneyTaskFetch
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/mj/task/mj-public/fetch", nil)
+		if batch {
+			mode = relayconstant.RelayModeMidjourneyTaskFetchByCondition
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/mj/task/list-by-condition", strings.NewReader(`{"ids":["mj-public"]}`))
+			ctx.Request.Header.Set("Content-Type", "application/json")
+		}
+		require.Nil(t, relay.RelayMidjourneyTask(ctx, mode))
+		assert.NotContains(t, rec.Body.String(), "quota_per_unit")
+		if tokenID == token.Id {
+			assert.Equal(t, "private, no-store", rec.Result().Header.Get("Cache-Control"))
+		}
+		return rec.Body.String()
+	}
+	stale.Progress, stale.Status = "100%", "SUCCESS"
+	won, err := stale.UpdateWithStatus("")
+	require.NoError(t, err)
+	require.True(t, won)
+	assert.JSONEq(t, `{"task_id":"mj-public","request_id":"mj-submit","settlement":"settled","amount_cny":"0.000730"}`, ojson.Get(query(token.Id, false), "newapi_billing").Raw)
+	assert.Equal(t, "0.000730", ojson.Get(query(token.Id, true), "0.newapi_billing.amount_cny").Str)
+	assert.NotContains(t, query(token.Id+1, false), "newapi_billing")
+	assert.NotContains(t, query(token.Id+1, true), "newapi_billing")
+	stale.Status = "FAILURE"
+	require.NoError(t, stale.Update())
+	assert.Equal(t, "pending", ojson.Get(query(token.Id, false), "newapi_billing.settlement").Str)
+	require.NoError(t, db.First(task, task.Id).Error)
+	model.UpdateUserUsedQuotaAndRequestCount(user.Id, 50)
+	model.UpdateChannelUsedQuota(ch.Id, 50)
+	require.True(t, service.RefundMidjourneyQuota(t.Context(), task, "test"))
+	assert.Equal(t, "0.000000", ojson.Get(query(token.Id, false), "newapi_billing.amount_cny").Str)
+	require.NoError(t, db.First(&user, user.Id).Error)
+	require.NoError(t, db.First(&token, token.Id).Error)
+	assert.Equal(t, 10000, user.Quota)
+	assert.Equal(t, 10000, token.RemainQuota)
+}
+
+// Exercise the actual HTTP dispatch and settlement against a local upstream.
+// Each protocol returns a different native body for the same fixed price.
+func TestRelayProtocolBilling(t *testing.T) {
+	db := setupTaskBillingDatabase(t)
+	service.InitHttpClient()
+	require.NoError(t, i18n.Init())
+	enableResponseBilling(t)
+	const name = "rb-test"
+	originalPrice := operation_setting.GetToolPrice(dto.BuildInToolWebSearchPreview)
+	operation_setting.SetToolPriceForTest(dto.BuildInToolWebSearchPreview, 10)
+	t.Cleanup(func() { operation_setting.SetToolPriceForTest(dto.BuildInToolWebSearchPreview, originalPrice) })
+	withTieredBillingConfig(t, map[string]string{name: "tiered_expr"}, map[string]string{name: `tier("request", fixed(0.0001))`})
+	oldCount, oldRetry, oldTimeout := constant.CountToken, common.RetryTimes, constant.StreamingTimeout
+	constant.CountToken, common.RetryTimes, constant.StreamingTimeout = false, 0, 30
+	t.Cleanup(func() {
+		constant.CountToken, common.RetryTimes, constant.StreamingTimeout = oldCount, oldRetry, oldTimeout
+	})
+	const answer = `{"id":"resp_1","object":"response","model":"rb-test","status":"completed","output":[],"usage":{"input_tokens":35,"output_tokens":15,"total_tokens":50}}`
+	const message = `{"type":"message","id":"msg_1","role":"assistant","model":"rb-test","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":35,"output_tokens":15}}`
+	const generated = `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":35,"candidatesTokenCount":15,"totalTokenCount":50}}`
+	const image = `{"created":123,"data":[{"url":"https://test.invalid/i"},{"b64_json":"eA=="},{"revised_prompt":"ignored"}]}`
+	const completion = `{"id":"cmpl_1","object":"text_completion","created":123,"model":"rb-test","choices":[{"text":"ok","index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":35,"completion_tokens":15,"total_tokens":50}}`
+	const content = `"contents":[{"role":"user","parts":[{"text":"hello"}]}]`
+	const prompt = `"messages":[{"role":"user","content":"hello"}],"max_tokens":12`
+	const geminiPath = "/v1beta/models/rb-test:"
+	const vector = `{"object":"list","data":[{"embedding":[0.125],"index":0}],"usage":{"prompt_tokens":35,"total_tokens":35}}`
+	const imageTokens = `{"created":123,"data":{"b64_json":"eA=="},"usage":{"input_tokens":20,"output_tokens":30,"total_tokens":50}}`
+	const audioUsage = `"usage":{"input_tokens":35,"output_tokens":15,"total_tokens":50}`
+	for i, tc := range []struct {
+		name, path             string
+		format                 types.RelayFormat
+		channel                int
+		fields, body, terminal string
+	}{
+		{"completions", "/v1/completions", types.RelayFormatOpenAI, constant.ChannelTypeOpenAI, `"prompt":"x"`, completion, ""},
+		{"text edit", "/v1/edits", types.RelayFormatOpenAI, constant.ChannelTypeOpenAI, `"input":"helo","instruction":"fix spelling"`, completion, ""},
+		{"text stream", "/v1/completions", types.RelayFormatOpenAI, constant.ChannelTypeOpenAI, `"prompt":"x","stream":true`, "data: " + completion + "\n\ndata: [DONE]\n\n", "text_completion"},
+		{"responses", "/v1/responses", types.RelayFormatOpenAIResponses, constant.ChannelTypeOpenAI, `"input":"x"`, answer, ""},
+		{"responses stream", "/v1/responses", types.RelayFormatOpenAIResponses, constant.ChannelTypeOpenAI, `"input":"x","stream":true`, "data: " + `{"type":"response.completed","response":` + answer + "}\n\n", "response.completed"},
+		{"compact", "/v1/responses/compact", types.RelayFormatOpenAIResponsesCompaction, constant.ChannelTypeOpenAI, `"input":"x"`, answer, ""},
+		{"claude", "/v1/messages", types.RelayFormatClaude, constant.ChannelTypeAnthropic, prompt, message, ""},
+		{"claude stream", "/v1/messages", types.RelayFormatClaude, constant.ChannelTypeAnthropic, prompt + `,"stream":true`, "data: " + `{"type":"message_start","message":` + message + "}\n\ndata: " + `{"type":"message_stop"}` + "\n\n", "message_stop"},
+		{"gemini", geminiPath + "generateContent", types.RelayFormatGemini, constant.ChannelTypeGemini, content, generated, ""},
+		{"gemini stream", geminiPath + "streamGenerateContent?alt=sse", types.RelayFormatGemini, constant.ChannelTypeGemini, content, "data: " + generated + "\n\n", "finishReason"},
+		{"embedding", "/v1/embeddings", types.RelayFormatEmbedding, constant.ChannelTypeOpenAI, `"input":"x"`, vector, ""},
+		{"engine embedding", "/v1/engines/rb-test/embeddings", types.RelayFormatEmbedding, constant.ChannelTypeOpenAI, `"input":"x"`, vector, ""},
+		{"gemini embed", geminiPath + "embedContent", types.RelayFormatGemini, constant.ChannelTypeGemini, `"content":{"parts":[{"text":"hello"}]}`, `{"embedding":{"values":[0.5]},"usageMetadata":{"promptTokenCount":35,"totalTokenCount":35}}`, ""},
+		{"gemini batch embed", geminiPath + "batchEmbedContents", types.RelayFormatGemini, constant.ChannelTypeGemini, `"requests":[{"content":{"parts":[{"text":"hello"}]}}]`, `{"embeddings":[{"values":[0.5]}],"usageMetadata":{"promptTokenCount":35,"totalTokenCount":35}}`, ""},
+		{"moderation", "/v1/moderations", types.RelayFormatOpenAI, constant.ChannelTypeOpenAI, `"input":"x"`, `{"id":"mod_1","results":[{"flagged":false}]}`, ""},
+		{"rerank", "/v1/rerank", types.RelayFormatRerank, constant.ChannelTypeOpenAI, `"query":"x","documents":["a"]`, `{"results":[{"index":0,"relevance_score":0.5}],"usage":{"total_tokens":35}}`, ""},
+		{"search", "/v1/tools/search", types.RelayFormatDeepSeekTools, constant.ChannelTypeNewAPI, `"query":"hi"`, `{"results":[{"title":"result"}]}`, ""},
+		{"fetch", "/v1/tools/fetch", types.RelayFormatDeepSeekTools, constant.ChannelTypeNewAPI, `"url":"https://test.invalid"`, `{"content":"result"}`, ""},
+		{"alpha search", "/v1/alpha/search", types.RelayFormatOpenAIAlphaSearch, constant.ChannelTypeNewAPI, `"query":"x"`, `{"results":[]}`, ""},
+		{"generate", "/v1/images/generations", types.RelayFormatOpenAIImage, constant.ChannelTypeOpenAI, `"prompt":"x","n":2`, image, ""},
+		{"image tokens", "/v1/images/generations", types.RelayFormatOpenAIImage, constant.ChannelTypeOpenAI, `"prompt":"x","n":1`, imageTokens, ""},
+		{"per image refund", "/v1/images/generations", types.RelayFormatOpenAIImage, constant.ChannelTypeOpenAI, `"prompt":"x","n":3`, image, ""},
+		{"per image extra", "/v1/images/edits", types.RelayFormatOpenAIImage, constant.ChannelTypeOpenAI, `"prompt":"x","image":"https://test.invalid/p","n":1,"stream":true`, "data: " + `{"type":"image_edit.completed","b64_json":"YQ=="}` + "\n\ndata: " + `{"type":"image_edit.completed","b64_json":"Yg=="}` + "\n\ndata: [DONE]\n\n", "image_edit.completed"},
+		{"edit", "/v1/images/edits", types.RelayFormatOpenAIImage, constant.ChannelTypeOpenAI, `"prompt":"x","image":"https://test.invalid/p","n":2`, image, ""},
+		{"image JSON to stream", "/v1/images/generations", types.RelayFormatOpenAIImage, constant.ChannelTypeOpenAI, `"prompt":"x","stream":true,"n":2`, image, "image_generation.completed"},
+		{"image event stream", "/v1/images/generations", types.RelayFormatOpenAIImage, constant.ChannelTypeOpenAI, `"prompt":"x","stream":true,"n":2`, "data: " + `{"type":"image_generation.completed","b64_json":"eA=="}` + "\n\ndata: [DONE]\n\n", "image_generation.completed"},
+		{"speech", "/v1/audio/speech", types.RelayFormatOpenAIAudio, constant.ChannelTypeOpenAI, `"input":"x","voice":"echo","response_format":"pcm"`, "\x00\x01\x02\xff", ""},
+		{"speech stream", "/v1/audio/speech", types.RelayFormatOpenAIAudio, constant.ChannelTypeOpenAI, `"input":"x","voice":"echo","stream_format":"sse"`, "data: " + `{"type":"speech.audio.delta","audio":"YQ=="}` + "\n\ndata: " + `{"type":"speech.audio.done",` + audioUsage + "}\n\n", "speech.audio.done"},
+		{"transcription", "/v1/audio/transcriptions", types.RelayFormatOpenAIAudio, constant.ChannelTypeOpenAI, "json", `{"text":"hello",` + audioUsage + "}", ""},
+		{"translated subtitle", "/v1/audio/translations", types.RelayFormatOpenAIAudio, constant.ChannelTypeOpenAI, "srt", "1\n00:00:01,000 --> 00:00:02,000\nHello\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if strings.HasPrefix(tc.name, "per image") {
+				withTieredBillingConfig(t, map[string]string{name: "tiered_expr"}, map[string]string{name: `tier("image", fixed(0.0001)) * image_count`})
+			}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				media := "application/json"
+				if strings.HasPrefix(tc.body, "data: ") {
+					media = "text/event-stream"
+				}
+				if tc.name == "speech" {
+					media = "audio/pcm"
+				}
+				if tc.fields == "srt" {
+					media = "application/x-subrip"
+				}
+				if strings.HasSuffix(tc.name, " embed") {
+					_, action, _ := strings.Cut(tc.path, ":")
+					assert.True(t, strings.HasSuffix(r.URL.Path, ":"+action), r.URL.Path)
+				}
+				w.Header().Set("Content-Type", media)
+				w.Header().Set(service.ResponseBillingHeader, "forged")
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer upstream.Close()
+			id := strconv.Itoa(i)
+			user := model.User{Username: "protocol" + id, AffCode: "p" + id, Quota: 1000000, Group: "default", Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: "test-protocol-" + id, Name: "client", RemainQuota: user.Quota, Status: common.TokenStatusEnabled}
+			require.NoError(t, db.Create(&token).Error)
+			ch := model.Channel{Type: tc.channel, Name: tc.name, Key: "test-key", Status: common.ChannelStatusEnabled, Models: name, BaseURL: &upstream.URL, Group: "default"}
+			if strings.HasSuffix(tc.name, " embed") {
+				ch.ModelMapping = common.GetPointer(`{"rb-test":"gemini-embedding-001"}`)
+			}
+			require.NoError(t, db.Create(&ch).Error)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"model":"rb-test",`+tc.fields+"}"))
+			c.Request.Header.Set("Content-Type", "application/json")
+			if tc.fields == "json" || tc.fields == "srt" {
+				var data bytes.Buffer
+				form := multipart.NewWriter(&data)
+				require.NoError(t, form.WriteField("model", name))
+				require.NoError(t, form.WriteField("response_format", tc.fields))
+				part, err := form.CreateFormFile("file", "voice.wav")
+				require.NoError(t, err)
+				_, err = part.Write([]byte("RIFF\x00\x00\x00\x00WAVE"))
+				require.NoError(t, err)
+				require.NoError(t, form.Close())
+				c.Request = httptest.NewRequest(http.MethodPost, tc.path, &data)
+				c.Request.Header.Set("Content-Type", form.FormDataContentType())
+			}
+			c.Set(common.RequestIdKey, "protocol-"+id)
+			common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
+			common.SetContextKey(c, constant.ContextKeyUserQuota, user.Quota)
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyTokenGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyTokenId, token.Id)
+			common.SetContextKey(c, constant.ContextKeyTokenKey, token.Key)
+			common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only"})
+			require.Nil(t, middleware.SetupContextForSelectedChannel(c, &ch, name))
+			Relay(c, tc.format)
+			body := rec.Body.String()
+			require.Equal(t, http.StatusOK, rec.Code, body)
+			assert.Equal(t, "private, no-store", rec.Result().Header.Get("Cache-Control"))
+			var receipt string
+			if tc.name == "alpha search" {
+				assert.Equal(t, tc.body, body)
+				receipt = rec.Result().Trailer.Get(service.ResponseBillingHeader)
+			} else if tc.name == "speech" || tc.fields == "srt" {
+				assert.Equal(t, tc.body, body)
+				receipt = rec.Result().Header.Get(service.ResponseBillingHeader)
+			} else {
+				assert.Empty(t, rec.Result().Header.Get(service.ResponseBillingHeader))
+				require.Equal(t, 1, strings.Count(body, `"newapi_billing"`), body)
+				if tc.terminal == "" {
+					receipt = ojson.Get(body, "newapi_billing").Raw
+				} else {
+					assert.NotContains(t, body, "chat.completion.chunk")
+					for line := range strings.SplitSeq(body, "\n") {
+						if data, ok := strings.CutPrefix(line, "data: "); ok && strings.Contains(data, `"newapi_billing"`) {
+							assert.Contains(t, data, tc.terminal)
+							receipt = ojson.Get(data, "newapi_billing").Raw
+						}
+					}
+				}
+			}
+			assert.Equal(t, "protocol-"+id, ojson.Get(receipt, "request_id").Str, body)
+			assert.Equal(t, "settled", ojson.Get(receipt, "settlement").Str, body)
+			switch {
+			case tc.name == "image tokens":
+				assert.JSONEq(t, `{"image_count":1,"input_tokens":20,"output_tokens":30}`, ojson.Get(receipt, "usage").Raw)
+			case tc.name == "per image extra":
+				assert.JSONEq(t, `{"image_count":2}`, ojson.Get(receipt, "usage").Raw)
+				assert.Equal(t, 2, strings.Count(body, `"type":"image_edit.completed"`))
+			case tc.format == types.RelayFormatOpenAIImage:
+				assert.JSONEq(t, `{"image_count":1}`, ojson.Get(receipt, "usage").Raw)
+			case tc.name == "transcription" || tc.name == "speech stream":
+				assert.JSONEq(t, `{"input_tokens":35,"output_tokens":15}`, ojson.Get(receipt, "usage").Raw)
+			}
+			var logs []model.Log
+			require.NoError(t, db.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Find(&logs).Error)
+			require.Len(t, logs, 1)
+			quota := logs[0].Quota
+			switch tc.name {
+			case "per image extra":
+				assert.Equal(t, 100, quota)
+			case "alpha search":
+				assert.Equal(t, 5050, quota) // Includes the web_search_preview call.
+			default:
+				assert.Equal(t, 50, quota)
+			}
+			assert.Equal(t, strconv.FormatFloat(float64(quota)*7.3/500000, 'f', 6, 64), ojson.Get(receipt, "amount_cny").Str)
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, 1000000-quota, user.Quota)
+			assert.Equal(t, 1000000-quota, token.RemainQuota)
+			assert.Equal(t, quota, user.UsedQuota)
+			assert.Equal(t, 1, user.RequestCount)
 		})
 	}
 }

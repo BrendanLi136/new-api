@@ -259,7 +259,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					if tc.tool {
 						info.ResponsesUsageInfo = &relaycommon.ResponsesUsageInfo{BuiltInTools: map[string]*relaycommon.BuildInToolInfo{"fixed_billing_tool": {CallCount: 1}}}
 					}
-					var result ChatSettlement
+					var result RelaySettlement
 					if tc.failAdjustment != "" {
 						const name = "test:settle_adjustment_error"
 						require.NoError(t, db.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
@@ -282,7 +282,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 						require.ErrorIs(t, result.Err, assert.AnError)
 						display := operation_setting.GetResponseBilling()
 						display.Enabled = true
-						assert.Nil(t, ChatResponseBilling(display, "submit", &result))
+						assert.Nil(t, RelayResponseBilling(display, "submit", &result))
 						wallet := quota - tc.want
 						if tc.failAdjustment == "quota" {
 							wallet = quota - reservation
@@ -310,7 +310,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 						assert.Equal(t, log.CompletionTokens, result.OutputTokens)
 						display := operation_setting.GetResponseBilling()
 						display.Enabled = true
-						view := ChatResponseBilling(display, "submit", &result)
+						view := RelayResponseBilling(display, "submit", &result)
 						if tc.fallback {
 							assert.True(t, result.Fallback)
 							assert.Nil(t, view, "an expression fallback is not a confirmed amount")
@@ -1798,7 +1798,7 @@ func TestResponseBillingAmountAndUsage(t *testing.T) {
 		quota int
 		want  string
 	}{{0, "0.000000"}, {50, "0.000730"}, {80, "0.001168"}, {common.MaxQuota, "31353.261246"}} {
-		view := ChatResponseBilling(display, "opaque id", &ChatSettlement{Quota: tc.quota, InputTokens: 35, OutputTokens: 15, CacheReadTokens: 10})
+		view := RelayResponseBilling(display, "opaque id", &RelaySettlement{Quota: tc.quota, InputTokens: 35, OutputTokens: 15, CacheReadTokens: 10})
 		require.NotNil(t, view)
 		require.NotNil(t, view.AmountCNY)
 		assert.Equal(t, tc.want, *view.AmountCNY)
@@ -1807,26 +1807,26 @@ func TestResponseBillingAmountAndUsage(t *testing.T) {
 		assert.Equal(t, 10, view.Usage.CacheReadTokens)
 		assert.Equal(t, 35, *view.Usage.InputTokens)
 	}
-	pending, err := common.Marshal(ChatResponseBilling(display, "submit", nil))
+	pending, err := common.Marshal(RelayResponseBilling(display, "submit", nil))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"request_id":"submit","settlement":"pending","amount_cny":null}`, string(pending))
-	assert.Nil(t, ChatResponseBilling(display, " ", &ChatSettlement{}))
-	assert.Nil(t, ChatResponseBilling(display, "submit", &ChatSettlement{Quota: -1}))
+	assert.Nil(t, RelayResponseBilling(display, " ", &RelaySettlement{}))
+	assert.Nil(t, RelayResponseBilling(display, "submit", &RelaySettlement{Quota: -1}))
 	for _, bad := range []float64{math.NaN(), 0, -2, math.Inf(1), math.Inf(-1)} {
 		broken := display
 		broken.QuotaPerUnit = bad
-		assert.Nil(t, ChatResponseBilling(broken, "submit", &ChatSettlement{}))
+		assert.Nil(t, RelayResponseBilling(broken, "submit", &RelaySettlement{}))
 		broken = display
 		broken.USDExchangeRate = bad
-		assert.Nil(t, ChatResponseBilling(broken, "submit", nil))
+		assert.Nil(t, RelayResponseBilling(broken, "submit", nil))
 	}
 	display.IncludeUsage = false
 	display.USDExchangeRate = 1
 	display.QuotaPerUnit = 2000000
-	rounded := ChatResponseBilling(display, "submit", &ChatSettlement{Quota: 1})
+	rounded := RelayResponseBilling(display, "submit", &RelaySettlement{Quota: 1})
 	require.NotNil(t, rounded)
 	assert.Equal(t, "0.000001", *rounded.AmountCNY)
 	assert.Nil(t, rounded.Usage)
 	display.Enabled = false
-	assert.Nil(t, ChatResponseBilling(display, "submit", &ChatSettlement{}))
+	assert.Nil(t, RelayResponseBilling(display, "submit", &RelaySettlement{}))
 }

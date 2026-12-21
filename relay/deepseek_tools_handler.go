@@ -129,6 +129,11 @@ func DeepSeekToolsHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIErr
 		if info.Billing != nil {
 			info.Billing.Refund(c)
 		}
+		if writer := helper.ResponseBillingWriter(c); writer != nil {
+			// The refund is asynchronous. Do not present a reservation as
+			// a final charge or assume the refund has already succeeded.
+			writer.Pending = true
+		}
 		return nil
 	}
 

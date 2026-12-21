@@ -436,6 +436,7 @@ func TestServeTaskPluginProtocolPostDurableObservationFailureUsesCanonicalRespon
 }
 
 func TestServeTaskPluginProtocolStreamsPinnedGenerationWithHostFraming(t *testing.T) {
+	enableResponseBilling(t)
 	oldPinned := compilePluginProtocolTestEndpoint(t, "generation-pinned", `
 		export const protocols = {openai_responses: {
 			renderEvents: function(ctx, task, previousState) {
@@ -464,6 +465,7 @@ func TestServeTaskPluginProtocolStreamsPinnedGenerationWithHostFraming(t *testin
 	require.NotSame(t, oldPinned.Plugin.Engine, newPinned.Plugin.Engine)
 
 	c, recorder := newPluginProtocolTestContext(true, true)
+	c.Set(common.RequestIdKey, "original-request")
 	c.Set(pluginruntime.ContextKeyRouteRequest, pluginruntime.RouteRequestContext{
 		Path:        "/v1/responses",
 		Method:      http.MethodPost,
@@ -485,16 +487,23 @@ func TestServeTaskPluginProtocolStreamsPinnedGenerationWithHostFraming(t *testin
 		if loadCount == 2 {
 			status = model.TaskStatus(model.TaskStatusSuccess)
 		}
-		return &model.Task{
+		task := &model.Task{
 			TaskID:   taskID,
 			UserId:   userID,
 			Platform: platform,
 			Status:   status,
-		}, true, nil
+		}
+		setProtocolTestSettlement(task)
+		return task, true, nil
 	}
 
 	serveTaskPluginProtocol(c, oldPinned, deps)
 
+	assert.Equal(t, 1, strings.Count(recorder.Body.String(), `"newapi_billing"`))
+	_, terminal, ok := strings.Cut(recorder.Body.String(), "event: response.completed\ndata: ")
+	require.True(t, ok)
+	assert.Contains(t, terminal, `"amount_cny":"0.000730"`)
+	assert.Contains(t, terminal, `"request_id":"original-request"`)
 	assert.Equal(t, 2, loadCount)
 	assert.True(t, recorder.Flushed)
 	assert.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
@@ -982,6 +991,7 @@ func TestServeTaskPluginProtocolRejectsObservationAdmissionBeforeSubmission(t *t
 }
 
 func TestServeTaskPluginProtocolBackgroundNonStreamReturnsPendingWithoutObservation(t *testing.T) {
+	enableResponseBilling(t)
 	pinned := compilePluginProtocolTestEndpoint(t, "background-create", `
 		export const protocols = {openai_responses: {
 			renderEvents: function() { throw new Error("background create called renderEvents"); },
@@ -989,11 +999,14 @@ func TestServeTaskPluginProtocolBackgroundNonStreamReturnsPendingWithoutObservat
 		}};
 	`)
 	c, recorder := newPluginProtocolTestContext(false, false)
+	c.Set(common.RequestIdKey, "original-request")
 	setProtocolRequestBackground(c, true)
 	loadCalls := 0
 	deps := pluginProtocolTestDeps()
 	deps.submit = func(_ *gin.Context, info *relaycommon.RelayInfo) (*taskSubmissionOutcome, *dto.TaskError) {
-		return pluginProtocolTestOutcome(info, pinned.Plugin.Meta.Key, "task_background", nil), nil
+		outcome := pluginProtocolTestOutcome(info, pinned.Plugin.Meta.Key, "task_background", nil)
+		setProtocolTestSettlement(outcome.Task)
+		return outcome, nil
 	}
 	deps.loadTask = func(context.Context, int, constant.TaskPlatform, string) (*model.Task, bool, error) {
 		loadCalls++
@@ -1007,6 +1020,7 @@ func TestServeTaskPluginProtocolBackgroundNonStreamReturnsPendingWithoutObservat
 	var response map[string]any
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 	assert.Equal(t, "resp_background", response["id"])
+	assert.Equal(t, map[string]any{"request_id": "original-request", "task_id": "task_background", "settlement": "pending", "amount_cny": nil}, response["newapi_billing"])
 	assert.Equal(t, "response", response["object"])
 	assert.Equal(t, "queued", response["status"])
 	assert.Equal(t, true, response["background"])
@@ -1193,6 +1207,7 @@ func TestRetrieveTaskPluginResponseSuccessRendersFinal(t *testing.T) {
 }
 
 func TestRetrieveTaskPluginResponseStreamOnlySuccessSynthesizesFromEvents(t *testing.T) {
+	enableResponseBilling(t)
 	logs := make([]string, 0, 1)
 	pinned := compilePluginProtocolRetrieveEndpoint(t, "retrieve-stream-only", `
 		export const protocols = {openai_responses: {
@@ -1205,17 +1220,26 @@ func TestRetrieveTaskPluginResponseStreamOnlySuccessSynthesizesFromEvents(t *tes
 	`, logsAppender(&logs))
 	pinned.Plugin.Meta.Protocols = []pluginruntime.ProtocolClaim{{Name: "openai_responses", Supports: []string{"stream"}}}
 	c, recorder := newPluginProtocolRetrieveContext("resp_retrieve_stream")
-	deps := pluginProtocolRetrieveDeps(pinned, &model.Task{
+	task := &model.Task{
 		TaskID:     "task_retrieve_stream",
 		Platform:   constant.TaskPlatform(pinned.Plugin.Meta.Key),
 		UserId:     71,
 		Status:     model.TaskStatusSuccess,
 		Properties: model.Properties{OriginModelName: "video-model"},
 		CreatedAt:  1_710_000_000,
-	}, true, nil)
+	}
+	setProtocolTestSettlement(task)
+	deps := pluginProtocolRetrieveDeps(pinned, task, true, nil)
 
 	retrieveTaskPluginResponse(c, deps)
 
+	assert.Contains(t, recorder.Body.String(), `"amount_cny":"0.000730"`)
+	assert.Contains(t, recorder.Body.String(), `"request_id":"original-request"`)
+	other, otherRecorder := newPluginProtocolRetrieveContext("resp_retrieve_stream")
+	common.SetContextKey(other, constant.ContextKeyTokenId, 82)
+	retrieveTaskPluginResponse(other, deps)
+	assert.Equal(t, http.StatusOK, otherRecorder.Code)
+	assert.NotContains(t, otherRecorder.Body.String(), "newapi_billing")
 	require.NotEmpty(t, logs)
 	assert.Contains(t, logs[0], "renderEvents called")
 	assert.Equal(t, http.StatusOK, recorder.Code)
@@ -1521,6 +1545,19 @@ func pluginProtocolTestDeps() pluginProtocolBridgeDeps {
 		heartbeatInterval:  time.Hour,
 		admissionTimeout:   time.Second,
 	}
+}
+
+func setProtocolTestSettlement(task *model.Task) {
+	task.Quota = 50
+	saved := &model.TaskBillingSettlement{Version: 1, SubmissionConfirmed: true, QuotaPerUnit: "500000", USDExchangeRate: "7.3"}
+	if task.Status.Terminal() {
+		if task.Status == model.TaskStatusFailure {
+			task.Quota = 0
+		}
+		saved.FinalStatus, saved.FinalQuota = task.Status, common.GetPointer(task.Quota)
+	}
+	task.PrivateData.Execution = &model.TaskExecutionSnapshot{RequestID: "original-request"}
+	task.PrivateData.TokenId, task.PrivateData.BillingSettlement = 81, saved
 }
 
 func pluginProtocolTestOutcome(
@@ -2030,6 +2067,7 @@ func TestImageProtocolOverridesPreservePluginJSONOrder(t *testing.T) {
 // terminal; a failure and the protocol timeout become OpenAI error envelopes
 // while the durable task stays with the background poller.
 func TestServeTaskPluginImageProtocolWaitsForAsynchronousTask(t *testing.T) {
+	enableResponseBilling(t)
 	for _, tc := range []struct {
 		name        string
 		terminal    model.TaskStatus
@@ -2044,6 +2082,7 @@ func TestServeTaskPluginImageProtocolWaitsForAsynchronousTask(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pinned := imageProtocolTestEndpoint(t)
 			c, recorder := newImageProtocolTestContext("")
+			c.Set(common.RequestIdKey, "original-request")
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://private.example.com")
 			deps := pluginProtocolTestDeps()
 			deps.imagePollInterval = time.Millisecond
@@ -2058,17 +2097,32 @@ func TestServeTaskPluginImageProtocolWaitsForAsynchronousTask(t *testing.T) {
 					return nil
 				}
 				task.Status = tc.terminal
+				setProtocolTestSettlement(task)
 				task.FailReason = "DataInspectionFailed: see https://private.example.com/jobs/1"
 				task.SetData(map[string]any{"images": []string{"https://cdn.example/polled.png"}})
 				return nil
 			}
 			deps.submit = func(_ *gin.Context, info *relaycommon.RelayInfo) (*taskSubmissionOutcome, *dto.TaskError) {
-				return imageProtocolTestOutcome(info, model.TaskStatusSubmitted), nil
+				outcome := imageProtocolTestOutcome(info, model.TaskStatusSubmitted)
+				setProtocolTestSettlement(outcome.Task)
+				return outcome, nil
 			}
 			serveTaskPluginImageProtocol(c, pinned, deps)
 			require.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
 			var response map[string]any
 			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			bill, ok := response["newapi_billing"].(map[string]any)
+			require.True(t, ok, recorder.Body.String())
+			assert.Equal(t, "task_image", bill["task_id"])
+			switch tc.terminal {
+			case model.TaskStatusSuccess:
+				assert.Equal(t, "0.000730", bill["amount_cny"])
+			case model.TaskStatusFailure:
+				assert.Equal(t, "0.000000", bill["amount_cny"])
+			default:
+				assert.Equal(t, "pending", bill["settlement"])
+				assert.Nil(t, bill["amount_cny"])
+			}
 			if tc.wantStatus == http.StatusOK {
 				assert.GreaterOrEqual(t, polls, 3)
 				assert.Equal(t, []any{map[string]any{"url": "https://cdn.example/polled.png"}}, response["data"])

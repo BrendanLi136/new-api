@@ -74,10 +74,14 @@ const (
 	ContextKeyAdminRejectReason ContextKey = "admin_reject_reason"
 
 	// ContextKeyLanguage stores the user's language preference for i18n
-	ContextKeyLanguage             ContextKey = "language"
-	ContextKeyIsStream             ContextKey = "is_stream"
-	ContextKeyResponseStreamStatus ContextKey = "response_stream_status"
-	ContextKeyChatBillingWriter    ContextKey = "chat_billing_writer"
+	ContextKeyLanguage              ContextKey = "language"
+	ContextKeyIsStream              ContextKey = "is_stream"
+	ContextKeyResponseStreamStatus  ContextKey = "response_stream_status"
+	ContextKeyResponseBillingWriter ContextKey = "response_billing_writer"
+	ContextKeyRealtimeBilling       ContextKey = "realtime_billing"
+	ContextKeyTaskBillingSettings   ContextKey = "task_billing_settings"
+	ContextKeyTaskProtocolBilling   ContextKey = "task_protocol_billing"
+	ContextKeyResponsesBackground   ContextKey = "responses_background"
 	// ContextKeyConsumeLog holds the *model.RecordConsumeLogParams of the
 	// request's last consume log, which request plugin report hooks read.
 	ContextKeyConsumeLog ContextKey = "consume_log"

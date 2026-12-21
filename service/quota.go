@@ -131,9 +131,9 @@ func PreWssConsumeQuota(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dt
 }
 
 func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, modelName string,
-	usage *dto.RealtimeUsage, extraContent []*common.Message) {
+	usage *dto.RealtimeUsage, extraContent []*common.Message) RelaySettlement {
 
-	quota, tieredResult, _ := realtimeSessionQuota(relayInfo, modelName, usage)
+	quota, tieredResult, fallback := realtimeSessionQuota(relayInfo, modelName, usage)
 	useTimeSeconds := time.Now().Unix() - relayInfo.StartTime.Unix()
 	tokenName := ctx.GetString("token_name")
 	completionRatio := decimal.NewFromFloat(ratio_setting.GetCompletionRatio(modelName))
@@ -175,8 +175,9 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
-		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
+	settleErr := SettleBilling(ctx, relayInfo, quota)
+	if settleErr != nil {
+		logger.LogError(ctx, common.LogText("error settling billing: %s", settleErr.Error()))
 	}
 
 	logModel := modelName
@@ -201,6 +202,11 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
 	})
+	return RelaySettlement{
+		Quota: quota, InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens,
+		CacheReadTokens: usage.InputTokenDetails.CachedTokens, MissingUsage: totalTokens == 0,
+		Fallback: fallback, Err: settleErr,
+	}
 }
 
 func CalcOpenRouterCacheCreateTokens(usage dto.Usage, priceData types.PriceData) int {
@@ -229,11 +235,13 @@ func CalcOpenRouterCacheCreateTokens(usage dto.Usage, priceData types.PriceData)
 	return quota
 }
 
-func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) {
-	SettleAudioQuota(ctx, relayInfo, usage, extraContent)
+func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) RelaySettlement {
+	result := SettleAudioQuota(ctx, relayInfo, usage, extraContent)
+	recordRelaySettlement(ctx, result)
+	return result
 }
 
-func SettleAudioQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) ChatSettlement {
+func SettleAudioQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) RelaySettlement {
 	missingUsage := usage == nil
 	if missingUsage {
 		usage = &dto.Usage{PromptTokens: relayInfo.GetEstimatePromptTokens(), TotalTokens: relayInfo.GetEstimatePromptTokens()}
@@ -347,7 +355,7 @@ func SettleAudioQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage 
 		Other:            other,
 	})
 	relayInfo.PerformanceOutputTokens = int64(usage.CompletionTokens)
-	return ChatSettlement{
+	return RelaySettlement{
 		Quota: quota, Err: settleErr, Fallback: tieredOk && tieredResult == nil,
 		MissingUsage: missingUsage,
 		InputTokens:  usage.PromptTokens, OutputTokens: usage.CompletionTokens,

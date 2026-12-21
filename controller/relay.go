@@ -60,22 +60,17 @@ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIErro
 }
 
 func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
-	var err *types.NewAPIError
-	if strings.Contains(c.Request.URL.Path, "embed") {
-		err = relay.GeminiEmbeddingHandler(c, info)
-	} else {
-		err = relay.GeminiHelper(c, info)
+	path := c.Request.URL.Path
+	if strings.HasSuffix(path, ":embedContent") || strings.HasSuffix(path, ":batchEmbedContents") {
+		return relay.GeminiEmbeddingHandler(c, info)
 	}
-	return err
+	return relay.GeminiHelper(c, info)
 }
 
 func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	requestId := c.GetString(common.RequestIdKey)
-	var display operation_setting.ResponseBillingSnapshot
-	if relayFormat == types.RelayFormatOpenAI && c.Request.Method == http.MethodPost && c.Request.URL.Path == "/v1/chat/completions" {
-		display = operation_setting.GetResponseBilling()
-	}
+	display := operation_setting.GetResponseBilling()
 	billingPrepared := false
 	replyEnded := false
 	//group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
@@ -119,30 +114,28 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				helper.StreamErrorData(c, relayFormat, newAPIError)
 				return
 			}
-			if relayFormat != types.RelayFormatOpenAIRealtime {
-				c.Header("Content-Type", "application/json; charset=utf-8")
-			}
-			switch relayFormat {
-			case types.RelayFormatOpenAIRealtime:
+			if relayFormat == types.RelayFormatOpenAIRealtime {
 				helper.WssError(c, ws, newAPIError.ToOpenAIError(upstreamURLs...))
-			case types.RelayFormatClaude:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"type":  "error",
-					"error": newAPIError.ToClaudeError(upstreamURLs...),
-				})
-			default:
-				body := gin.H{"error": newAPIError.ToOpenAIError(upstreamURLs...)}
-				if billingPrepared && display.Enabled {
-					if c.Writer.Written() {
-						return
-					}
-					if billing := service.ChatResponseBilling(display, requestId, nil); billing != nil {
-						service.PrivateBillingHeaders(c.Writer.Header())
-						body["newapi_billing"] = billing
-					}
-				}
-				c.JSON(newAPIError.StatusCode, body)
+				return
 			}
+			c.Header("Content-Type", "application/json; charset=utf-8")
+			body := gin.H{}
+			if relayFormat == types.RelayFormatClaude {
+				body["type"] = "error"
+				body["error"] = newAPIError.ToClaudeError(upstreamURLs...)
+			} else {
+				body["error"] = newAPIError.ToOpenAIError(upstreamURLs...)
+			}
+			if billingPrepared && display.Enabled {
+				if c.Writer.Written() {
+					return
+				}
+				if billing := service.RelayResponseBilling(display, requestId, nil); billing != nil {
+					service.PrivateBillingHeaders(c.Writer.Header())
+					body["newapi_billing"] = billing
+				}
+			}
+			c.JSON(newAPIError.StatusCode, body)
 		}
 	}()
 
@@ -195,6 +188,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	generalSettings := operation_setting.GetGeneralSetting()
 	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled {
+		if display.Enabled {
+			helper.SetEventStreamHeaders(c)
+			service.PrivateBillingHeaders(c.Writer.Header())
+		}
 		stopKeepAlive := helper.StartStreamKeepAlive(c, time.Duration(generalSettings.PingIntervalSeconds)*time.Second)
 		defer stopKeepAlive()
 	}
@@ -205,7 +202,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	defer func() {
 		newAPIError = relay.RefundFailedRequestBilling(c, relayInfo, newAPIError)
 	}()
-	billingPrepared = relayInfo.RelayMode == relayconstant.RelayModeChatCompletions
+	billingPrepared = relayFormat != types.RelayFormatOpenAIRealtime
 	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
 		display.QuotaPerUnit = snap.QuotaPerUnit
 	}
@@ -252,14 +249,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		// The request plugins' reply checks read the answer this attempt
 		// writes; without a reply instance nothing changes.
 		requestplugin.CaptureResponse(c, relayFormat, relayInfo)
-		var billing *helper.ChatBillingWriter
+		var billing *helper.BillingWriter
 		if billingPrepared && display.Enabled {
-			billing = helper.BeginChatBilling(c, relayInfo)
+			billing = helper.BeginResponseBilling(c, relayInfo)
 		}
 		finishReply := requestplugin.CheckReply(c, relayFormat, relayInfo)
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
-			newAPIError = relay.WssHelper(c, relayInfo)
+			newAPIError = relay.WssHelper(c, relayInfo, display)
 		case types.RelayFormatClaude:
 			newAPIError = relay.ClaudeHelper(c, relayInfo)
 		case types.RelayFormatGemini:
@@ -379,6 +376,7 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 }
 
 func RelayMidjourney(c *gin.Context) {
+	service.TaskBillingSettings(c)
 	policy := service.RequestPolicy(c)
 	defer func() {
 		if policy.Attempts > 0 && !policy.Successful {
@@ -552,29 +550,6 @@ type taskSubmissionOutcome struct {
 	Billing   *service.ResponseBilling
 }
 
-// Protocol bridges and native presenters share the submission lifecycle,
-// but only these host-owned POSTs publish a billing extension.
-func hostTaskSubmission(c *gin.Context) bool {
-	if c.Request.Method != http.MethodPost {
-		return false
-	}
-	if _, native := c.Get(pluginruntime.ContextKeyPinnedRoute); native {
-		return false
-	}
-	path := c.Request.URL.Path
-	if path == "/v1/videos" || path == "/v1/video/generations" {
-		return true
-	}
-	if key, ok := strings.CutPrefix(path, "/v1/tasks/"); ok {
-		return key != "" && !strings.Contains(key, "/")
-	}
-	if rest, ok := strings.CutPrefix(path, "/v1/videos/"); ok {
-		id, remix := strings.CutSuffix(rest, "/remix")
-		return remix && id != "" && !strings.Contains(id, "/")
-	}
-	return false
-}
-
 func RelayTask(c *gin.Context) {
 	var relayInfo *relaycommon.RelayInfo
 	var taskErr *taskdto.TaskError
@@ -643,10 +618,7 @@ func executeTaskSubmissionWith(
 	relayInfo *relaycommon.RelayInfo,
 	submit taskSubmitAttempt,
 ) (*taskSubmissionOutcome, *taskdto.TaskError) {
-	var display operation_setting.ResponseBillingSnapshot
-	if hostTaskSubmission(c) {
-		display = operation_setting.GetResponseBilling()
-	}
+	display := service.TaskBillingSettings(c)
 	policy := service.RequestPolicy(c)
 	diagnostics := newTaskPluginSubmitDiagnostics(c)
 	diagnostics.start(relayInfo)
@@ -835,7 +807,8 @@ func executeTaskSubmissionWith(
 	stage = "insert"
 	task := model.InitTask(result.Platform, relayInfo)
 	task.PrivateData.Execution = service.TaskExecutionSnapshotFromContext(c)
-	if display.Enabled && !c.Writer.Written() && strings.TrimSpace(c.GetString(common.RequestIdKey)) != "" {
+	task.PrivateData.ResponsesBackground = common.GetContextKeyBool(c, constant.ContextKeyResponsesBackground)
+	if display.Enabled && strings.TrimSpace(c.GetString(common.RequestIdKey)) != "" {
 		task.PrivateData.BillingSettlement = service.NewTaskBillingSettlement(display, relayInfo.TieredBillingSnapshot)
 	}
 	task.PrivateData.UpstreamTaskID = result.UpstreamTaskID
@@ -950,6 +923,9 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 	diagnostics := newTaskPluginSubmitDiagnostics(c)
 	// A native route that relayed the vendor's event stream has answered.
 	if c.Writer.Written() {
+		if c.Writer.Header().Get("Trailer") == service.ResponseBillingHeader && c.Request.Context().Err() == nil {
+			service.SetBillingHeader(c.Writer.Header(), outcome.Billing)
+		}
 		diagnostics.present(outcome.Task, "native_stream")
 		return
 	}
@@ -969,7 +945,7 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 				viewValue, valueErr := taskPluginProtocolJSONValue(view)
 				if valueErr == nil {
 					if body, callErr := pinned.Plugin.Engine.CallPath(c.Request.Context(), "native", []string{pinned.Route.Render}, requestContext.JSValue(), viewValue); callErr == nil {
-						if replyErr := middleware.WriteNativeReply(c, http.StatusOK, body); replyErr == nil {
+						if replyErr := middleware.WriteNativeTaskReply(c, http.StatusOK, body, outcome.Billing); replyErr == nil {
 							diagnostics.present(outcome.Task, "native_presenter")
 							return
 						} else {

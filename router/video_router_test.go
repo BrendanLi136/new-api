@@ -164,6 +164,8 @@ func TestGetOpenAIVideoRouteHandsNativeXAITaskToPluginQuery(t *testing.T) {
 	require.NoError(t, model.DB.Create(&model.User{Id: 92, Username: "xai-fetch-user", Status: common.UserStatusEnabled, Group: "default", Quota: 100}).Error)
 	token := model.Token{UserId: 92, Key: "xaifetch", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}
 	require.NoError(t, model.DB.Create(&token).Error)
+	other := model.Token{UserId: 92, Key: "otherxaifetch", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}
+	require.NoError(t, model.DB.Create(&other).Error)
 	for taskID, requestPath := range map[string]string{"task_xai_native": "/v1/videos/generations", "task_xai_pinned": "/xai/v1/videos/generations", "task_xai_openai": "/v1/videos"} {
 		task := &model.Task{
 			CreatedAt:  1710000000,
@@ -235,12 +237,16 @@ func TestGetOpenAIVideoRouteHandsNativeXAITaskToPluginQuery(t *testing.T) {
 			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 			assert.Equal(t, testCase.wantStatus, response["status"])
 			assert.Equal(t, testCase.wantObject, response["object"])
-			if testCase.wantObject == "video" {
-				assert.Equal(t, map[string]any{"amount_cny": "0.000000", "settlement": "settled", "request_id": "submit-xai", "task_id": testCase.taskID}, response["newapi_billing"])
-			} else {
-				assert.NotContains(t, response, "newapi_billing")
-			}
+			assert.Equal(t, map[string]any{"amount_cny": "0.000000", "settlement": "settled", "request_id": "submit-xai", "task_id": testCase.taskID}, response["newapi_billing"])
 			assert.NotContains(t, recorder.Body.String(), "xai-private-1")
+			request = httptest.NewRequest(http.MethodGet, "/v1/videos/"+testCase.taskID, nil)
+			request.Header.Set("Authorization", "Bearer sk-otherxaifetch")
+			hidden := httptest.NewRecorder()
+			engine.ServeHTTP(hidden, request)
+			require.Equal(t, http.StatusOK, hidden.Code, hidden.Body.String())
+			assert.NotContains(t, hidden.Body.String(), "newapi_billing")
+			assert.NotContains(t, hidden.Body.String(), "submit-xai")
+			assert.NotContains(t, hidden.Body.String(), "xai-private-1")
 		})
 	}
 }

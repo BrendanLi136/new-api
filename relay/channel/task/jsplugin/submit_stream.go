@@ -14,6 +14,7 @@ import (
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pluginkit"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -187,6 +188,14 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 // response; a client that has left only misses the rest.
 func relaySubmitEvent(c *gin.Context, frame string) {
 	helper.SetEventStreamHeaders(c)
+	if service.TaskBillingSettings(c).Enabled {
+		// Native SSE commits before task persistence. The trailer can
+		// carry the result without delaying the stream or adding an event.
+		if !c.Writer.Written() {
+			service.DeclareBillingTrailer(c.Writer.Header())
+		}
+		frame = helper.CleanNativeBillingEvent(frame)
+	}
 	_, _ = c.Writer.WriteString(frame)
 	c.Writer.Flush()
 }

@@ -188,13 +188,9 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 func settleChatUsage(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) {
 	containAudioTokens := usage != nil && (usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0)
 	containsAudioRatios := ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-	var result service.ChatSettlement
 	if containAudioTokens && containsAudioRatios {
-		result = service.SettleAudioQuota(c, info, usage, nil)
+		service.PostAudioConsumeQuota(c, info, usage, nil)
 	} else {
-		result = service.SettleTextQuota(c, info, usage, nil)
-	}
-	if billing := helper.ChatBilling(c); billing != nil {
-		billing.Settlement = &result
+		service.PostTextConsumeQuota(c, info, usage, nil)
 	}
 }

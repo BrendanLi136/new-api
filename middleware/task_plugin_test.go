@@ -25,6 +25,7 @@ import (
 	builtinplugins "github.com/QuantumNous/new-api/plugins"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -3150,4 +3151,68 @@ func TestNativeRouteCredentialRewritesOnlyTheVendorsOwnForm(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNativeTaskBilling(t *testing.T) {
+	display := operation_setting.ResponseBillingSnapshot{ResponseBillingSetting: operation_setting.ResponseBillingSetting{Enabled: true}}
+	view := &service.ResponseBilling{RequestID: "submit", TaskID: "job", Settlement: "pending"}
+	t.Run("submit wrapper and redirect", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		common.SetContextKey(c, constant.ContextKeyTaskBillingSettings, display)
+		reply := map[string]any{"__status": 202, "__headers": map[string]any{"Retry-After": "3"}, "__body": map[string]any{"status": "queued", "newapi_billing": "fake"}}
+		require.NoError(t, WriteNativeTaskReply(c, 200, reply, view))
+		assert.Equal(t, 202, rec.Code)
+		assert.Equal(t, "3", rec.Header().Get("Retry-After"))
+		assert.Equal(t, "private, no-store", rec.Header().Get("Cache-Control"))
+		assert.JSONEq(t, `{"status":"queued","newapi_billing":{"request_id":"submit","task_id":"job","settlement":"pending","amount_cny":null}}`, rec.Body.String())
+
+		rec = httptest.NewRecorder()
+		c, _ = gin.CreateTestContext(rec)
+		common.SetContextKey(c, constant.ContextKeyTaskBillingSettings, display)
+		require.NoError(t, WriteNativeTaskReply(c, 200, map[string]any{"__status": 303, "__headers": map[string]any{"Location": "/task/job"}}, view))
+		assert.Equal(t, 303, rec.Code)
+		assert.Empty(t, rec.Body.String())
+		assert.Equal(t, "/task/job", rec.Header().Get("Location"))
+		assert.JSONEq(t, `{"request_id":"submit","task_id":"job","settlement":"pending","amount_cny":null}`, rec.Header().Get(service.ResponseBillingHeader))
+	})
+	t.Run("reordered dynamic query only returns the original token's bill", func(t *testing.T) {
+		setupTaskPluginRouteDB(t)
+		plugin := compileTaskRoutePlugin(t, `
+export const meta={apiVersion:1,key:"native-billing",name:"Native",version:"1.0.0",author:{name:"Test"},models:["doc"],fetchMode:"per_task",routes:[{method:"POST",path:"/vendor/query",type:"dynamic",decode:"decodeQuery",render:"renderQuery"}]};
+export const native={
+  decodeQuery:function(ctx){return {kind:"query",taskIds:ctx.body.value.ids};},
+  renderQuery:function(ctx,tasks){return {__status:200,__body:{newapi_billing:"fake",data:tasks.reverse().map(function(t){return {task_id:t.task_id,newapi_billing:"fake"};})}};}
+};
+export function buildSubmitRequest(){return {url:"https://example.com"};}
+export function parseSubmitResponse(){return {taskId:"one"};}
+export function buildQueryRequest(){return {url:"https://example.com"};}
+export function parseTaskResult(){return {status:"SUCCESS"};}
+`)
+		for i, id := range []string{"task-a", "task-b"} {
+			insertTaskPluginRouteTask(t, &model.Task{TaskID: id, UserId: 7, Platform: "native-billing", Status: model.TaskStatusSuccess, Quota: 50, PrivateData: model.TaskPrivateData{
+				TokenId: 8 + i, Execution: &model.TaskExecutionSnapshot{RequestID: "submit-" + id},
+				BillingSettlement: &model.TaskBillingSettlement{Version: 1, QuotaPerUnit: "500000", USDExchangeRate: "7.3", SubmissionConfirmed: true, FinalStatus: model.TaskStatusSuccess, FinalQuota: common.GetPointer(50)},
+			}})
+		}
+		router := gin.New()
+		router.POST("/vendor/query", pinTaskPluginRoute(plugin, 0), func(c *gin.Context) {
+			c.Set("id", 7)
+			c.Set("token_id", 8)
+			common.SetContextKey(c, constant.ContextKeyTaskBillingSettings, display)
+			c.Next()
+		}, PrepareTaskPluginRoute())
+		for _, ids := range []string{`["task-a","task-b"]`, `["task-a"]`} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/vendor/query", strings.NewReader(`{"ids":`+ids+"}"))
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(rec, req)
+			require.Equal(t, 200, rec.Code, rec.Body.String())
+			prefix := ""
+			if strings.Contains(ids, "task-b") {
+				prefix = `{"task_id":"task-b"},`
+			}
+			assert.JSONEq(t, `{"data":[`+prefix+`{"task_id":"task-a","newapi_billing":{"request_id":"submit-task-a","task_id":"task-a","settlement":"settled","amount_cny":"0.000730"}}]}`, rec.Body.String())
+		}
+	})
 }

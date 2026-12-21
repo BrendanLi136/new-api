@@ -64,6 +64,9 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		}
 
 		// 写入响应到客户端
+		if billing := helper.ResponseBillingWriter(c); billing != nil {
+			billing.AllowBillingBody()
+		}
 		c.Writer.WriteHeaderNow()
 		_, err = c.Writer.Write(bodyBytes)
 		if err != nil {

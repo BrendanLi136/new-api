@@ -414,7 +414,7 @@ func TestStreamScannerHandler_PingSentDuringSlowUpstream(t *testing.T) {
 	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
 
 	c.Set(common.RequestIdKey, "ping-test")
-	writer := BeginChatBilling(c, info)
+	writer := BeginResponseBilling(c, info)
 	var count atomic.Int64
 	done := make(chan struct{})
 	go func() {
@@ -437,7 +437,7 @@ func TestStreamScannerHandler_PingSentDuringSlowUpstream(t *testing.T) {
 
 	info.StreamStatus.MarkCompleted()
 	Done(c)
-	writer.Settlement = &service.ChatSettlement{Quota: 50}
+	writer.Settlement = &service.RelaySettlement{Quota: 50}
 	display := operation_setting.GetResponseBilling()
 	display.Enabled = true
 	writer.Finish(c, display, true)
