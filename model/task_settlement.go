@@ -3,6 +3,7 @@ package model
 import (
 	"bytes"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -23,11 +24,21 @@ type TaskBillingSettlement struct {
 	ImageCount          *int       `json:"image_count,omitempty"`
 }
 
+// SQLite has one writer. Serialize these short read-modify-write transactions
+// so a submission and its pollers cannot repeatedly invalidate each other's
+// snapshots. Other SQLite writers may still require a fresh transaction.
+var sqliteBillingMerge sync.Mutex
+
 // withLockedBillingTask retries only the task-row merge. Neither charging
 // nor plugin execution may be repeated after a SQLite snapshot conflict.
 func (t *Task) withLockedBillingTask(merge func(*gorm.DB, *Task) error) error {
 	if t.ID <= 0 {
 		return errors.New("missing task primary key")
+	}
+	sqlite := common.UsingMainDatabase(common.DatabaseTypeSQLite)
+	if sqlite {
+		sqliteBillingMerge.Lock()
+		defer sqliteBillingMerge.Unlock()
 	}
 	for attempt := 0; ; attempt++ {
 		err := DB.Transaction(func(tx *gorm.DB) error {
@@ -39,7 +50,7 @@ func (t *Task) withLockedBillingTask(merge func(*gorm.DB, *Task) error) error {
 			return merge(tx, &latest)
 		})
 		var sqliteErr interface{ Code() int }
-		if err == nil || attempt >= 4 || !common.UsingMainDatabase(common.DatabaseTypeSQLite) ||
+		if err == nil || attempt >= 7 || !sqlite ||
 			!errors.As(err, &sqliteErr) {
 			return err
 		}
